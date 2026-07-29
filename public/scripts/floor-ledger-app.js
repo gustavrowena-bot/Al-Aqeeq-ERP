@@ -13,11 +13,14 @@ async function loadState(){
     const res = await window.storage.get(STORE_KEY, true);
     state = res && res.value ? JSON.parse(res.value) : blankState();
   }catch(e){ state = blankState(); }
+  // seedDemo() resets `state` internally (state = blankState(); ...), so it
+  // must run BEFORE the admin migration below — otherwise, on a brand-new
+  // empty store, seeding would wipe out the default admin we just created.
+  if((!state.items || Object.keys(state.items).length===0) && !state.initialized){ seedDemo(); }
   if(!state.admins || Object.keys(state.admins).length===0){
     // upgrade path for states saved before multi-admin existed
     state.admins = { 'admin-default': { id:'admin-default', name:'Admin', password: state.adminPassword || 'admin123' } };
-  }
-  if((!state.items || Object.keys(state.items).length===0) && !state.initialized){ seedDemo(); }
+  }{ seedDemo(); }
   renderAll();
 }
 function queueSave(){
