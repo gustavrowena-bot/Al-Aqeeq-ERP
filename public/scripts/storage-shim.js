@@ -1,54 +1,57 @@
 /**
  * Floor Ledger runs on Claude.ai's artifact `window.storage` API in its
  * original form. This shim reimplements that same async get/set contract
- * on top of the browser's localStorage so the app persists data when run
- * as a standalone Next.js site.
- *
- * Swap this file out for a real backend (a database + API route, or a
- * hosted key/value store) if you need data shared across devices/users —
- * see the README for pointers.
+ * on top of a real server-side API route (/api/storage, backed by a
+ * database) so data is shared across every device and browser hitting this
+ * deployment — not siloed per-browser the way localStorage was.
  */
 (function () {
-  function safeParseExisting(key) {
-    try {
-      return localStorage.getItem(key);
-    } catch (e) {
-      console.error('storage-shim: localStorage read failed', e);
-      return null;
-    }
+  function apiUrl(key) {
+    return '/api/storage?key=' + encodeURIComponent(key);
   }
 
   window.storage = {
     get: function (key, _shared) {
-      return new Promise(function (resolve) {
-        var raw = safeParseExisting(key);
-        if (raw === null) {
-          resolve(null);
-          return;
-        }
-        resolve({ key: key, value: raw, shared: !!_shared });
+      // IMPORTANT: only a real 404 resolves to null (meaning "genuinely
+      // nothing saved yet" — expected on a brand-new database). Any other
+      // failure (network blip, timeout, 500) throws instead of silently
+      // resolving to null. Treating every failure as "no data" was the
+      // actual cause of data appearing to randomly revert to demo values —
+      // one transient failed request would make the app think the
+      // database was empty, reseed demo data in memory, and then the next
+      // save would write that demo data right over the real records.
+      return fetch(apiUrl(key), { cache: 'no-store' }).then(function (res) {
+        if (res.status === 404) return null;
+        if (!res.ok) throw new Error('storage get failed: ' + res.status);
+        return res.json();
       });
     },
     set: function (key, value, _shared) {
-      return new Promise(function (resolve, reject) {
-        try {
-          localStorage.setItem(key, value);
-          resolve({ key: key, value: value, shared: !!_shared });
-        } catch (e) {
-          console.error('storage-shim: localStorage write failed', e);
-          reject(e);
-        }
-      });
+      return fetch('/api/storage', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: key, value: value }),
+        cache: 'no-store',
+      })
+        .then(function (res) {
+          if (!res.ok) throw new Error('storage set failed: ' + res.status);
+          return res.json();
+        })
+        .catch(function (e) {
+          console.error('storage-shim: set failed', e);
+          throw e;
+        });
     },
     delete: function (key, _shared) {
-      return new Promise(function (resolve) {
-        try {
-          localStorage.removeItem(key);
-          resolve({ key: key, deleted: true, shared: !!_shared });
-        } catch (e) {
-          resolve(null);
-        }
-      });
+      return fetch(apiUrl(key), { method: 'DELETE', cache: 'no-store' })
+        .then(function (res) {
+          if (!res.ok) throw new Error('storage delete failed: ' + res.status);
+          return res.json();
+        })
+        .catch(function (e) {
+          console.error('storage-shim: delete failed', e);
+          return null;
+        });
     },
   };
 })();

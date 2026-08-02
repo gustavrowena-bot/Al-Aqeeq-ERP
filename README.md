@@ -63,6 +63,9 @@ public/
   scripts/
     storage-shim.js       — see below
     floor-ledger-app.js   — the original app logic, unchanged
+app/
+  api/
+    storage/route.ts  — server-side get/set/delete backed by Vercel KV
 ```
 
 `page.tsx` renders three empty containers (`#layout`, `#modal-root`,
@@ -76,17 +79,38 @@ conflict between the two rendering models.
 The original artifact ran inside Claude.ai and persisted state through a
 platform-provided `window.storage.get/set` API (a hosted key-value store).
 That API doesn't exist outside Claude.ai, so `storage-shim.js` re-implements
-the same `get(key, shared)` / `set(key, value, shared)` contract on top of
-`localStorage`. This means:
+the same `get(key, shared)` / `set(key, value, shared)` contract — now on
+top of `app/api/storage/route.ts`, a server-side route backed by a real
+Redis database via the **Vercel Marketplace → Upstash** integration
+(Vercel's own standalone "KV" product was discontinued; Upstash Redis
+through the Marketplace is the current path), instead of `localStorage`.
+This means:
 
-- Data persists per-browser, not across devices or users.
-- The `shared` flag (originally "visible to all users") is accepted but
-  ignored — everything is local to whoever's browser it is.
+- Data is shared across every device/browser hitting this deployment — the
+  actual fix for the "why doesn't my other device see the same data"
+  problem.
+- One-time setup in the Vercel dashboard: Project → **Storage** → browse
+  the **Marketplace Database Providers** → **Upstash** → create a Redis
+  database → connect it to this project. Vercel auto-injects credentials
+  as env vars; no code changes needed (the route checks both common naming
+  schemes the integration might use).
+- The `shared` flag is still accepted for signature-compatibility but
+  effectively always shared now, same as it always was for this app (the
+  app itself only ever calls `get`/`set` with `shared: true`).
 
-If you need real multi-user sync, swap `storage-shim.js` for calls to a
-Next.js API route backed by a database (Postgres, SQLite, etc.), keeping the
-same `get`/`set` function signatures so `floor-ledger-app.js` doesn't need
-to change.
+**Known limitation — not yet hardened:** `/api/storage` has no
+authentication of its own. The app's admin/worker login checks all happen
+client-side (a password/PIN typed into a form, checked in JavaScript), so
+anyone who finds the deployed URL and knows to hit `/api/storage?key=mrp_state_v2`
+directly can read or overwrite all data — including the stored admin
+passwords, which are plain text — without ever going through a login
+screen. That was already somewhat true with a public artifact link, but a
+real public URL raises the stakes. If this matters for your use case (and
+for a live factory system holding real admin credentials, it probably
+does), the fix is to move authentication server-side: hash passwords, issue
+a signed session cookie on login, and check that cookie in the API route
+before allowing reads/writes. Worth doing before this becomes the system
+of record.
 
 ### Why not "real" React components?
 
