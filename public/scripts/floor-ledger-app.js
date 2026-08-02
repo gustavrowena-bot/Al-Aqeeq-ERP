@@ -4,17 +4,70 @@ let state = null;
 let saveTimer = null;
 
 function blankState(){
-  return { items:{}, recipes:{}, workers:{}, orders:{}, jobs:{}, requests:{}, txlog:[], seq:1, initialized:false, adminPassword:'admin123' };
+  return { items:{}, recipes:{}, workers:{}, admins:{}, orders:{}, jobs:{}, requests:{}, txlog:[], seq:1, initialized:false };
 }
 function nid(prefix){ state.seq=(state.seq||1)+1; return prefix+'-'+state.seq.toString(36); }
 
-async function loadState(){
+const SESSION_KEY = 'floor_ledger_session';
+function saveSession(){
   try{
-    const res = await window.storage.get(STORE_KEY, true);
+    localStorage.setItem(SESSION_KEY, JSON.stringify({ role: ui.role, adminId: ui.adminId, workerId: ui.workerId }));
+  }catch(e){ /* localStorage unavailable — session just won't persist, non-fatal */ }
+}
+function clearSession(){
+  try{ localStorage.removeItem(SESSION_KEY); }catch(e){}
+}
+function restoreSession(){
+  let saved;
+  try{ saved = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null'); }catch(e){ saved = null; }
+  if(!saved) return;
+  if(saved.role==='admin' && saved.adminId && state.admins[saved.adminId]){
+    ui.role='admin'; ui.adminLoggedIn=true; ui.adminId=saved.adminId;
+  } else if(saved.role==='worker' && saved.workerId && state.workers[saved.workerId]){
+    ui.role='worker'; ui.workerLoggedIn=true; ui.workerId=saved.workerId;
+  } else {
+    clearSession(); // stale reference (admin/worker was removed) — drop it
+  }
+}
+
+async function loadState(){
+  let res;
+  try{
+    res = await window.storage.get(STORE_KEY, true);
+  }catch(e){
+    // A genuinely failed request (network blip, timeout, transient 500) —
+    // NOT the same as "no data exists yet". Do not fall back to a blank/
+    // reseeded state here: that state would look normal, and the next
+    // save would silently overwrite the real saved data with it. Show an
+    // explicit retry instead of guessing.
+    console.error('loadState: failed to reach storage', e);
+    document.getElementById('layout').innerHTML =
+      '<div class="card" style="margin:24px;max-width:480px;">' +
+      '<h3 style="color:var(--red);">Couldn\'t load your data</h3>' +
+      '<p class="hint" style="margin:8px 0 14px;">The connection to the database failed. ' +
+      'Nothing has been changed or overwritten — it\'s safe to just retry.</p>' +
+      '<button class="btn primary" onclick="location.reload()">Retry</button></div>';
+    return;
+  }
+  try{
     state = res && res.value ? JSON.parse(res.value) : blankState();
-  }catch(e){ state = blankState(); }
-  if(!state.adminPassword) state.adminPassword = 'admin123'; // upgrade path for states saved before auth existed
+  }catch(e){
+    console.error('loadState: saved data is corrupted', e);
+    document.getElementById('layout').innerHTML =
+      '<div class="card" style="margin:24px;max-width:480px;">' +
+      '<h3 style="color:var(--red);">Saved data looks corrupted</h3>' +
+      '<p class="hint" style="margin:8px 0 14px;">This needs a look before continuing — nothing has been overwritten.</p></div>';
+    return;
+  }
+  // seedDemo() resets `state` internally (state = blankState(); ...), so it
+  // must run BEFORE the admin migration below — otherwise, on a brand-new
+  // empty store, seeding would wipe out the default admin we just created.
   if((!state.items || Object.keys(state.items).length===0) && !state.initialized){ seedDemo(); }
+  if(!state.admins || Object.keys(state.admins).length===0){
+    // upgrade path for states saved before multi-admin existed
+    state.admins = { 'admin-default': { id:'admin-default', name:'Admin', password: state.adminPassword || 'admin123' } };
+  }
+  restoreSession();
   renderAll();
 }
 function queueSave(){
@@ -30,30 +83,33 @@ function log(text){
 }
 
 function changeAdminPassword(){
-  const current = prompt('Enter the current admin password to confirm:');
+  const admin = state.admins[ui.adminId];
+  if(!admin){ toast('Sign in again to change your password.', true); return; }
+  const current = prompt('Enter your current password to confirm:');
   if(current===null) return;
-  if(current!==state.adminPassword){ toast('Incorrect current password.', true); return; }
-  const next = prompt('Enter the new admin password (min 4 characters):');
+  if(current!==admin.password){ toast('Incorrect current password.', true); return; }
+  const next = prompt('Enter your new password (min 4 characters):');
   if(next===null) return;
   if(next.trim().length<4){ toast('Password too short — use at least 4 characters.', true); return; }
-  state.adminPassword = next.trim();
-  log('Admin password changed.');
+  admin.password = next.trim();
+  log(`Admin password changed — ${admin.name}.`);
   queueSave();
-  toast('Admin password updated.');
+  toast('Password updated.');
 }
 
 function clearAllData(){
   if(!confirm('This permanently deletes every item, recipe, order, job, request, and worker. This cannot be undone. Continue?')) return;
-  const keepPassword = state.adminPassword;
+  const keepAdmins = state.admins;
+  const keepAdminId = ui.adminId;
   state = blankState();
   state.initialized = true; // prevents demo data from silently coming back on next load
-  if(keepPassword) state.adminPassword = keepPassword;
+  if(keepAdmins) state.admins = keepAdmins;
   log('All data cleared by admin — ready for a fresh import.');
   queueSave();
-  ui = { role:'admin', tab:'log', workerId:null, workerLoggedIn:false, workerLoginError:'', adminLoggedIn:true, adminLoginError:'',
+  ui = { role:'admin', tab:'log', workerId:null, workerLoggedIn:false, workerLoginError:'', adminLoggedIn:true, adminId:keepAdminId, adminLoginError:'',
     recipeSearch:'', recipeFamily:'all', recipeCategory:'all', recipeCollapsed:{},
     invSearch:'', invType:'all', invCategory:'all', invFamily:'all', invSortKey:'name', invSortDir:'asc',
-    invBuildProductId:null, invBuildQty:1, invBuildDismissed:false };
+    invBuildProductId:null, invBuildQty:1, invBuildDismissed:false, jobsStatus:'active', jobsFrom:'', jobsTo:'' };
   renderAll();
   toast('All data cleared.');
 }
@@ -161,19 +217,91 @@ function recipePool(recipes){
 /* ============================= BOM ENGINE ============================= */
 function recipeForOutput(itemId){ return Object.values(state.recipes).find(r=>r.outputItemId===itemId) || null; }
 
-function explodeOrder(productItemId, orderQty){
-  const gross = {};
-  function agg(itemId, qty){
-    gross[itemId] = (gross[itemId]||0) + qty;
-    const r = recipeForOutput(itemId);
-    if(r && !r.isCutting){ r.inputs.forEach(inp=> agg(inp.itemId, inp.qty*qty)); }
+function itemInUseReason(itemId){
+  if(recipeForOutput(itemId)) return 'a recipe outputs this item';
+  if(Object.values(state.recipes).some(r=>r.inputs.some(inp=>inp.itemId===itemId))) return 'a recipe uses this item as an input';
+  if(Object.values(state.jobs).some(j=>{ const r=j.recipeSnapshot; return r && (r.outputItemId===itemId || r.inputs.some(inp=>inp.itemId===itemId)); })) return 'a job references this item';
+  return null;
+}
+
+// How much of an item is already committed to OTHER open (non-done) assembly
+// jobs' remaining work. Cutting jobs aren't included — their material draw
+// is decided per cutting run, not reserved in advance.
+// Reservation totals are cached per render (invalidated at the top of
+// renderAll) since this gets queried once per input per job per render —
+// recomputing a full job scan every single call gets expensive as job
+// counts grow.
+let _reservedCache = null;
+function computeReservedCache(){
+  const cache = {};
+  Object.values(state.jobs).forEach(j=>{
+    if(j.status==='done') return;
+    const r = j.recipeSnapshot;
+    if(!r || r.isCutting) return;
+    const remaining = j.targetQty - j.completedQty;
+    if(remaining<=0) return;
+    r.inputs.forEach(inp=>{ cache[inp.itemId] = (cache[inp.itemId]||0) + inp.qty*remaining; });
+  });
+  return cache;
+}
+function reservedQty(itemId, excludeJobId){
+  if(!_reservedCache) _reservedCache = computeReservedCache();
+  let total = _reservedCache[itemId] || 0;
+  if(excludeJobId){
+    const job = state.jobs[excludeJobId];
+    if(job && job.status!=='done'){
+      const r = job.recipeSnapshot;
+      if(r && !r.isCutting){
+        const remaining = job.targetQty - job.completedQty;
+        if(remaining>0){ r.inputs.forEach(inp=>{ if(inp.itemId===itemId) total -= inp.qty*remaining; }); }
+      }
+    }
   }
-  agg(productItemId, orderQty);
+  return Math.max(0, total);
+}
+function availableQty(itemId, excludeJobId){
+  const item = state.items[itemId];
+  if(!item) return 0;
+  return Math.max(0, item.qty - reservedQty(itemId, excludeJobId));
+}
+// Cumulative amount of a raw item consumed across all jobs, ever — derived
+// from job history so it stays accurate through undos automatically.
+function materialUsedTotal(itemId){
+  let total = 0;
+  Object.values(state.jobs).forEach(j=>{
+    (j.history||[]).forEach(entry=>{
+      if(entry.type==='complete'){ entry.inputsUsed.forEach(u=>{ if(u.itemId===itemId) total+=u.qty; }); }
+      else if(entry.type==='cut'){ if(entry.rawItemId===itemId) total += entry.beamsUsed; }
+    });
+  });
+  return total;
+}
+
+function explodeOrder(productItemId, orderQty){
+  // Classic low-level-coded MRP netting: process the tree top-down, and
+  // only push demand onto an item's own inputs for the SHORTFALL that
+  // remains after checking that item's stock — not its raw gross demand.
+  // This stops phantom jobs for sub-components (e.g. rails, beams) when
+  // the parent (e.g. front/back parts) already has enough stock on hand.
+  const lowLevel = {};
+  function computeLevels(itemId, level){
+    lowLevel[itemId] = Math.max(lowLevel[itemId]||0, level);
+    const r = recipeForOutput(itemId);
+    if(r && !r.isCutting){ r.inputs.forEach(inp=> computeLevels(inp.itemId, level+1)); }
+  }
+  computeLevels(productItemId, 0);
+
+  const grossDemand = {}; grossDemand[productItemId] = orderQty;
   const plan = [];
-  Object.keys(gross).forEach(itemId=>{
+  Object.keys(lowLevel).sort((a,b)=>lowLevel[a]-lowLevel[b]).forEach(itemId=>{
     const item = state.items[itemId]; if(!item) return;
-    const have = item.qty, need = gross[itemId], net = Math.max(0, need-have);
-    plan.push({itemId, need, have, net, recipe: recipeForOutput(itemId)});
+    const need = grossDemand[itemId]||0;
+    const have = availableQty(itemId), net = Math.max(0, need-have);
+    const recipe = recipeForOutput(itemId);
+    plan.push({itemId, need, have, net, recipe});
+    if(net>0 && recipe && !recipe.isCutting){
+      recipe.inputs.forEach(inp=>{ grossDemand[inp.itemId] = (grossDemand[inp.itemId]||0) + inp.qty*net; });
+    }
   });
   return plan;
 }
@@ -182,7 +310,7 @@ function createJob(recipeId, targetQty, orderId){
   const r = state.recipes[recipeId];
   const job = {
     id: nid('job'), recipeId, orderId: orderId||null,
-    targetQty, completedQty:0, assignedWorkerId:null, status:'open',
+    targetQty, completedQty:0, materialUsed:0, assignedWorkerId:null, status:'open',
     isCutting: !!r.isCutting, createdAt:new Date().toISOString(),
     recipeSnapshot: JSON.parse(JSON.stringify(r)), // versioned: this job always executes against these numbers
     history: []
@@ -194,10 +322,13 @@ function createJob(recipeId, targetQty, orderId){
 function maxCompletable(job){
   const r = job.recipeSnapshot;
   const remaining = job.targetQty - job.completedQty;
-  if(r.isCutting) return remaining;
+  if(r.isCutting){
+    const rawAvail = availableQty(r.inputs[0].itemId);
+    return rawAvail>0 ? remaining : 0;
+  }
   let maxByStock = Infinity;
   r.inputs.forEach(inp=>{
-    const avail = state.items[inp.itemId] ? state.items[inp.itemId].qty : 0;
+    const avail = availableQty(inp.itemId, job.id);
     maxByStock = Math.min(maxByStock, Math.floor(avail/inp.qty));
   });
   return Math.max(0, Math.min(remaining, maxByStock));
@@ -230,10 +361,15 @@ function submitCuttingRun(jobId, beamsUsed, outputs, scrapNote){
   rawItem.qty -= beamsUsed;
   const appliedOutputs = [];
   outputs.forEach(o=>{ if(o.qty>0 && state.items[o.itemId]){ state.items[o.itemId].qty += o.qty; appliedOutputs.push({itemId:o.itemId, qty:o.qty}); } });
-  job.completedQty += beamsUsed;
+  // Progress toward the job's target is measured by pieces of the target
+  // output produced, not by beams consumed — a beam can yield several
+  // target pieces (or none, if this run was cutting a different length).
+  const producedTarget = appliedOutputs.filter(o=>o.itemId===r.outputItemId).reduce((s,o)=>s+o.qty,0);
+  job.completedQty += producedTarget;
+  job.materialUsed = (job.materialUsed||0) + beamsUsed;
   const wasDone = job.completedQty>=job.targetQty;
   if(wasDone) job.status='done';
-  job.history.push({ts:new Date().toISOString(), type:'cut', beamsUsed, rawItemId, outputs:appliedOutputs, note:scrapNote||'', closedJob:wasDone});
+  job.history.push({ts:new Date().toISOString(), type:'cut', beamsUsed, rawItemId, outputs:appliedOutputs, producedTarget, note:scrapNote||'', closedJob:wasDone});
   log(`Job ${job.id} (cutting): -${beamsUsed} ${rawItem.name}; produced ${appliedOutputs.map(o=>o.qty+' '+state.items[o.itemId].name).join(', ')||'nothing'}.${scrapNote?' Note: '+scrapNote:''}`);
   queueSave();
   return true;
@@ -250,7 +386,8 @@ function undoLastEntry(jobId){
   } else if(entry.type==='cut'){
     if(state.items[entry.rawItemId]) state.items[entry.rawItemId].qty += entry.beamsUsed;
     entry.outputs.forEach(o=>{ if(state.items[o.itemId]) state.items[o.itemId].qty -= o.qty; });
-    job.completedQty -= entry.beamsUsed;
+    job.completedQty -= (entry.producedTarget||0);
+    job.materialUsed = Math.max(0, (job.materialUsed||0) - entry.beamsUsed);
   }
   if(entry.closedJob) job.status='open';
   log(`Undo on job ${job.id}: reversed last entry, inventory rolled back.`);
@@ -258,11 +395,44 @@ function undoLastEntry(jobId){
   return true;
 }
 
+function deleteJob(jobId){
+  const job = state.jobs[jobId];
+  if(!job) return false;
+  (job.history||[]).slice().reverse().forEach(entry=>{
+    if(entry.type==='complete'){
+      entry.inputsUsed.forEach(u=>{ if(state.items[u.itemId]) state.items[u.itemId].qty += u.qty; });
+      if(state.items[entry.outputItemId]) state.items[entry.outputItemId].qty -= entry.outputQty;
+    } else if(entry.type==='cut'){
+      if(state.items[entry.rawItemId]) state.items[entry.rawItemId].qty += entry.beamsUsed;
+      entry.outputs.forEach(o=>{ if(state.items[o.itemId]) state.items[o.itemId].qty -= o.qty; });
+    }
+  });
+  Object.values(state.orders).forEach(o=>{ o.jobIds = (o.jobIds||[]).filter(id=>id!==jobId); });
+  const hadHistory = job.history && job.history.length>0;
+  const name = job.recipeSnapshot.name;
+  delete state.jobs[jobId];
+  log(`Job ${jobId} (${name}) deleted.${hadHistory?' Inventory effects from its history were reversed.':''}`);
+  queueSave();
+  return true;
+}
+
+function setJobTargetQty(jobId, newQty){
+  const job = state.jobs[jobId];
+  if(!job || newQty<job.completedQty) return false;
+  const old = job.targetQty;
+  job.targetQty = newQty;
+  job.status = job.completedQty>=job.targetQty ? 'done' : 'open';
+  log(`Job ${jobId} target changed: ${old} → ${newQty}.`);
+  queueSave();
+  return true;
+}
+
 /* ============================= UI STATE ============================= */
-let ui = { role:'admin', tab:'inventory', workerId:null, workerLoggedIn:false, workerLoginError:'', adminLoggedIn:false, adminLoginError:'',
+let ui = { role:'admin', tab:'inventory', workerId:null, workerLoggedIn:false, workerLoginError:'', adminLoggedIn:false, adminId:null, adminLoginError:'',
   recipeSearch:'', recipeFamily:'all', recipeCategory:'all', recipeCollapsed:{},
   invSearch:'', invType:'all', invCategory:'all', invFamily:'all', invSortKey:'name', invSortDir:'asc',
-  invBuildProductId:null, invBuildQty:1, invBuildDismissed:false };
+  invBuildProductId:null, invBuildQty:1, invBuildDismissed:false,
+  jobsStatus:'active', jobsFrom:'', jobsTo:'' };
 
 function toast(msg, isErr){
   const root = document.getElementById('toast-root');
@@ -274,6 +444,7 @@ document.getElementById('btn-worker').onclick = ()=>{ ui.role='worker'; renderAl
 
 /* ============================= RENDER: ROOT ============================= */
 function renderAll(){
+  _reservedCache = null;
   document.getElementById('btn-admin').classList.toggle('active', ui.role==='admin');
   document.getElementById('btn-worker').classList.toggle('active', ui.role==='worker');
   renderTicker();
@@ -296,10 +467,10 @@ function renderTicker(){
   const wrap = document.getElementById('ticker-wrap'); const track = document.getElementById('ticker-track');
   if(low.length===0){ wrap.classList.add('hidden'); return; }
   wrap.classList.remove('hidden');
-  const items = low.map(i=>`<span>${escapeHtml(i.name)} — ${i.qty} ${i.unit} on hand</span>`);
+  const items = low.map(i=>`<span>${escapeHtml(i.name)} — ${i.type==='raw'?i.qty:availableQty(i.id)} ${i.unit} ${i.type==='raw'?'on hand':'available'}</span>`);
   track.innerHTML = items.join('') + items.join('');
 }
-function lowStockThreshold(item){ return item.qty <= 3; }
+function lowStockThreshold(item){ return availableQty(item.id) <= 3; }
 function escapeHtml(s){ return String(s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
 /* ============================= ADMIN SHELL ============================= */
@@ -309,9 +480,10 @@ function renderAdmin(){
   const tabs = document.createElement('div'); tabs.className='tabs';
 
   const sessionBox = document.createElement('div'); sessionBox.style.cssText='padding:0 18px 12px;border-bottom:1px solid var(--line);margin-bottom:10px;';
-  sessionBox.innerHTML = `<div class="hint" style="margin-bottom:6px;">Signed in as Admin</div>`;
+  const currentAdmin = state.admins[ui.adminId];
+  sessionBox.innerHTML = `<div class="hint" style="margin-bottom:6px;">Signed in as ${escapeHtml(currentAdmin?currentAdmin.name:'Admin')}</div>`;
   const signOutBtn = document.createElement('button'); signOutBtn.className='btn small ghost'; signOutBtn.textContent='Sign Out';
-  signOutBtn.onclick = ()=>{ ui.adminLoggedIn=false; renderAll(); };
+  signOutBtn.onclick = ()=>{ ui.adminLoggedIn=false; ui.adminId=null; clearSession(); renderAll(); };
   sessionBox.appendChild(signOutBtn);
   tabs.appendChild(sessionBox);
 
@@ -322,6 +494,7 @@ function renderAdmin(){
     ['jobs','Jobs', Object.values(state.jobs).filter(j=>j.status==='open').length],
     ['requests','Requests', Object.values(state.requests).filter(r=>r.status==='open').length],
     ['workers','Workers', Object.keys(state.workers).length],
+    ['admins','Admins', Object.keys(state.admins).length],
     ['log','Activity Log', null],
   ];
   tabDefs.forEach(([key,label,count])=>{
@@ -332,7 +505,7 @@ function renderAdmin(){
   });
   wrap.appendChild(tabs);
   const main = document.createElement('div'); main.className='main';
-  const renderers = { inventory:renderInventoryPanel, recipes:renderRecipesPanel, orders:renderOrdersPanel, jobs:renderJobsPanel, requests:renderRequestsPanel, workers:renderWorkersPanel, log:renderLogPanel };
+  const renderers = { inventory:renderInventoryPanel, recipes:renderRecipesPanel, orders:renderOrdersPanel, jobs:renderJobsPanel, requests:renderRequestsPanel, workers:renderWorkersPanel, admins:renderAdminsPanel, log:renderLogPanel };
   main.appendChild(renderers[ui.tab]());
   wrap.appendChild(main);
   return wrap;
@@ -341,9 +514,11 @@ function renderAdmin(){
 function renderAdminLogin(){
   const wrap = document.createElement('div'); wrap.className='main'; wrap.style.width='100%';
   const box = document.createElement('div'); box.className='login-screen';
+  const adminList = Object.values(state.admins);
   box.innerHTML = `<h2 style="margin-bottom:14px;">Admin Sign In</h2>
     <div class="card">
       <div class="hint mb">This console controls inventory, recipes, and orders — kept separate from the Worker Floor.</div>
+      <div class="field"><label>Name</label><select id="admin-name">${adminList.map(a=>`<option value="${a.id}">${escapeHtml(a.name)}</option>`).join('')}</select></div>
       <div class="field"><label>Password</label><input type="password" id="admin-pw" maxlength="60" placeholder="••••••••"></div>
       ${ui.adminLoginError?`<div class="hint" style="color:var(--red);">${escapeHtml(ui.adminLoginError)}</div>`:''}
       <button class="btn primary" id="admin-submit" style="width:100%;margin-top:8px;">Sign In</button>
@@ -352,7 +527,9 @@ function renderAdminLogin(){
   setTimeout(()=>{
     const pwField = document.getElementById('admin-pw');
     const submit = ()=>{
-      if(pwField.value===state.adminPassword){ ui.adminLoggedIn=true; ui.adminLoginError=''; renderAll(); }
+      const aid = document.getElementById('admin-name').value;
+      const admin = state.admins[aid];
+      if(admin && pwField.value===admin.password){ ui.adminLoggedIn=true; ui.adminId=aid; ui.adminLoginError=''; saveSession(); renderAll(); }
       else { ui.adminLoginError='Incorrect password.'; renderAll(); }
     };
     document.getElementById('admin-submit').onclick = submit;
@@ -551,12 +728,21 @@ function renderInventoryPanel(){
   table.appendChild(thead);
   filtered.forEach(i=>{
     const tr = document.createElement('tr'); tr.style.cursor='pointer';
+    let stockCell;
+    if(i.type==='raw'){
+      stockCell = `<span class="qty ok">${materialUsedTotal(i.id)}</span> <span class="hint">${escapeHtml(i.unit)} used</span>`;
+    } else {
+      const reserved = reservedQty(i.id);
+      const avail = Math.max(0, i.qty-reserved);
+      stockCell = `<span class="qty ${lowStockThreshold(i)?'low':'ok'}">${avail}</span> <span class="hint">${escapeHtml(i.unit)}</span>` +
+        (reserved>0 ? ` <span class="hint" style="display:block;">(${i.qty} on hand · ${reserved} reserved)</span>` : '');
+    }
     tr.innerHTML = `<td>${escapeHtml(i.name)}</td>
       <td>${categoryOf(i)==='Uncategorized'?'<span class="hint">—</span>':escapeHtml(categoryOf(i))}</td>
       <td>${escapeHtml(familyOf(i))}</td>
       <td>${escapeHtml(variantOf(i))}</td>
       <td><span class="tag ${i.type}">${i.type}</span></td>
-      <td><span class="qty ${lowStockThreshold(i)?'low':'ok'}">${i.qty}</span> <span class="hint">${escapeHtml(i.unit)}</span></td>`;
+      <td>${stockCell}</td>`;
     tr.onclick = ()=>openItemModal(i);
     table.appendChild(tr);
   });
@@ -614,9 +800,11 @@ function openItemModal(existing){
   document.getElementById('f-cancel').onclick = closeModal;
   if(existing){
     document.getElementById('f-del').onclick = ()=>{
-      if(recipeForOutput(existing.id)){ toast('Cannot delete — a recipe outputs this item.', true); return; }
+      const reason = itemInUseReason(existing.id);
+      if(reason){ toast(`Cannot delete — ${reason}.`, true); return; }
       delete state.items[existing.id];
       log(`Item removed: ${existing.name}`);
+      queueSave();
       closeModal(); renderAll();
     };
   }
@@ -639,7 +827,7 @@ function openItemModal(existing){
       existing.name=name; existing.family=family; existing.variant=variant; existing.category=category; existing.type=type; existing.unit=unit; existing.qty=qty;
       log(`Manual stock correction — ${name}: ${delta>=0?'+':''}${delta} ${unit} (now ${qty})`);
     }
-    closeModal(); renderAll();
+    closeModal(); queueSave(); renderAll();
   };
 }
 
@@ -788,7 +976,7 @@ function renderRecipesPanel(){
       row.appendChild(main);
       const actions = document.createElement('div'); actions.className='rr-actions';
       actions.appendChild(mkSmallBtn('Edit', (e)=>{ e.stopPropagation(); openRecipeModal(r); }));
-      actions.appendChild(mkSmallBtn('Delete', (e)=>{ e.stopPropagation(); delete state.recipes[r.id]; log(`Recipe deleted: ${r.name}`); renderAll(); }, 'danger'));
+      actions.appendChild(mkSmallBtn('Delete', (e)=>{ e.stopPropagation(); delete state.recipes[r.id]; log(`Recipe deleted: ${r.name}`); queueSave(); renderAll(); }, 'danger'));
       row.appendChild(actions);
       bodyEl.appendChild(row);
     });
@@ -925,7 +1113,7 @@ function openFamilyTemplateModal(outputFamily){
       else { const id=nid('recipe'); state.recipes[id]={id, name:`Assemble ${it.name}`, outputItemId:it.id, inputs, isCutting:false}; created++; }
     });
     log(`Recipe table saved for "${outputFamily}" — ${created} created, ${updated} updated${skipped?', '+skipped+' left blank':''}.`);
-    closeModal(); renderAll();
+    closeModal(); queueSave(); renderAll();
     toast(`Saved — ${created} created, ${updated} updated${skipped?', '+skipped+' left blank':''}.`);
   };
   actions.appendChild(cancelBtn); actions.appendChild(saveBtn);
@@ -989,7 +1177,7 @@ function openRecipeModal(existing){
   renderInputsSection();
   document.getElementById('f-cutting').onchange = renderInputsSection;
   document.getElementById('f-cancel').onclick = closeModal;
-  if(existing){ document.getElementById('f-del').onclick = ()=>{ delete state.recipes[existing.id]; log(`Recipe deleted: ${existing.name}`); closeModal(); renderAll(); }; }
+  if(existing){ document.getElementById('f-del').onclick = ()=>{ delete state.recipes[existing.id]; log(`Recipe deleted: ${existing.name}`); queueSave(); closeModal(); renderAll(); }; }
   document.getElementById('f-save').onclick = ()=>{
     const name = document.getElementById('f-name').value.trim();
     const cutting = document.getElementById('f-cutting').checked;
@@ -1005,7 +1193,7 @@ function openRecipeModal(existing){
       existing.name=name; existing.outputItemId=outputItemId; existing.inputs=finalInputs; existing.isCutting=cutting;
       log(`Recipe updated: ${name} (existing in-progress jobs keep their original numbers)`);
     }
-    closeModal(); renderAll();
+    closeModal(); queueSave(); renderAll();
   };
 }
 
@@ -1042,10 +1230,11 @@ function renderOrdersPanel(){
 }
 
 function openOrderModal(){
-  const candidates = Object.values(state.items).filter(i=>i.type==='product'||i.type==='component');
+  const candidates = Object.values(state.items).filter(i=>i.type==='product');
   let prodId = candidates[0] ? candidates[0].id : null;
   const body = document.createElement('div');
   body.innerHTML = `<h3>New Order</h3>
+    <div class="hint mb">Orders are for finished products only. Need more of a single component without a full build? Use <b>+ Manual Job</b> on the Jobs tab instead.</div>
     <div class="row">
       <div class="field" style="flex:2;"><label>Product</label><div id="f-prod-wrap"></div></div>
       <div class="field"><label>Quantity</label><input type="number" id="f-qty" value="1" min="1"></div>
@@ -1082,7 +1271,7 @@ function openOrderModal(){
     plan.filter(p=>p.net>0).forEach(p=>{ if(p.recipe){ const job=createJob(p.recipe.id, p.net, orderId); jobIds.push(job.id); } });
     state.orders[orderId] = {id:orderId, productItemId:prodId, qty, createdAt:new Date().toISOString(), jobIds};
     log(`Order placed: ${qty} × ${state.items[prodId].name} — ${jobIds.length} job(s) created.`);
-    closeModal(); ui.tab='orders'; renderAll();
+    closeModal(); queueSave(); ui.tab='orders'; renderAll();
     toast(`Order created — ${jobIds.length} job(s) generated.`);
   };
 }
@@ -1097,8 +1286,43 @@ function renderJobsPanel(){
   head.appendChild(addBtn);
   el.appendChild(head);
 
-  const jobs = Object.values(state.jobs).sort((a,b)=>b.createdAt.localeCompare(a.createdAt));
-  if(jobs.length===0){ el.appendChild(emptyState('No jobs yet','Place an order, or add a manual job.')); return el; }
+  const allJobs = Object.values(state.jobs).sort((a,b)=>b.createdAt.localeCompare(a.createdAt));
+  if(allJobs.length===0){ el.appendChild(emptyState('No jobs yet','Place an order, or add a manual job.')); return el; }
+
+  const filterBar = document.createElement('div'); filterBar.className='row'; filterBar.style.cssText='align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap;';
+  const statusSel = document.createElement('select');
+  [['active','Open + Blocked'],['open','Open only'],['blocked','Blocked only'],['done','Done only'],['all','All']].forEach(([v,label])=>{
+    const o = document.createElement('option'); o.value=v; o.textContent=label; if(ui.jobsStatus===v) o.selected=true; statusSel.appendChild(o);
+  });
+  statusSel.onchange = e=>{ ui.jobsStatus = e.target.value; renderAll(); };
+  const fromField = document.createElement('div'); fromField.innerHTML = `<label class="hint" style="display:block;margin-bottom:2px;">From</label>`;
+  const fromInput = document.createElement('input'); fromInput.type='date'; fromInput.value=ui.jobsFrom;
+  fromInput.onchange = e=>{ ui.jobsFrom = e.target.value; renderAll(); };
+  fromField.appendChild(fromInput);
+  const toField = document.createElement('div'); toField.innerHTML = `<label class="hint" style="display:block;margin-bottom:2px;">To</label>`;
+  const toInput = document.createElement('input'); toInput.type='date'; toInput.value=ui.jobsTo;
+  toInput.onchange = e=>{ ui.jobsTo = e.target.value; renderAll(); };
+  toField.appendChild(toInput);
+  filterBar.appendChild(statusSel); filterBar.appendChild(fromField); filterBar.appendChild(toField);
+  if(ui.jobsFrom||ui.jobsTo||ui.jobsStatus!=='active'){
+    const resetBtn = document.createElement('button'); resetBtn.className='btn small ghost'; resetBtn.textContent='Reset filters';
+    resetBtn.onclick = ()=>{ ui.jobsStatus='active'; ui.jobsFrom=''; ui.jobsTo=''; renderAll(); };
+    filterBar.appendChild(resetBtn);
+  }
+  el.appendChild(filterBar);
+
+  const jobs = allJobs.filter(j=>{
+    const isBlocked = j.status==='open' && maxCompletable(j)<=0;
+    if(ui.jobsStatus==='open' && !(j.status==='open' && !isBlocked)) return false;
+    if(ui.jobsStatus==='blocked' && !isBlocked) return false;
+    if(ui.jobsStatus==='done' && j.status!=='done') return false;
+    if(ui.jobsStatus==='active' && j.status==='done') return false;
+    const created = j.createdAt.slice(0,10);
+    if(ui.jobsFrom && created<ui.jobsFrom) return false;
+    if(ui.jobsTo && created>ui.jobsTo) return false;
+    return true;
+  });
+  if(jobs.length===0){ el.appendChild(emptyState('No jobs match this filter','Try widening the status or date range.')); return el; }
 
   jobs.forEach(j=>{
     const r = j.recipeSnapshot;
@@ -1108,14 +1332,15 @@ function renderJobsPanel(){
     const card = document.createElement('div');
     card.className = `ticket status-${j.status==='done'?'done':(blocked?'blocked':'open')}`;
     const w = j.assignedWorkerId?state.workers[j.assignedWorkerId]:null;
-    const progLabel = r.isCutting ? `${j.completedQty} / ${j.targetQty} beams cut` : `${j.completedQty} / ${j.targetQty} ${out?escapeHtml(out.name):''}`;
+    const progLabel = `${j.completedQty} / ${j.targetQty} ${out?escapeHtml(out.name):''}`;
+    const materialLine = r.isCutting ? `<div class="hint" style="margin-top:2px;">Material used: ${j.materialUsed||0} × ${escapeHtml(state.items[r.inputs[0].itemId]?state.items[r.inputs[0].itemId].name:'')}</div>` : '';
     card.innerHTML = `<div class="ticket-body">
       <div class="ticket-top">
         <div><h4>${escapeHtml(r.name)}</h4><div class="ticket-id">${j.id} ${j.orderId?'· order '+j.orderId:'· manual'}</div></div>
         <span class="stamp ${j.status==='done'?'done':(blocked?'blocked':'open')}">${j.status==='done'?'DONE':(blocked?'BLOCKED':'OPEN')}</span>
       </div>
       <div class="progress-wrap"><div class="progress-bar"><div class="progress-fill" style="width:${Math.round(j.completedQty/j.targetQty*100)}%"></div></div>
-        <div class="progress-label">${progLabel}</div></div>
+        <div class="progress-label">${progLabel}</div>${materialLine}</div>
       <div class="row" style="align-items:center;">
         <div class="hint">Assigned: ${w?escapeHtml(w.name):'unassigned'}</div>
         <select class="assign-sel" style="max-width:200px;">
@@ -1127,14 +1352,25 @@ function renderJobsPanel(){
     card.querySelector('.assign-sel').onchange = (e)=>{
       j.assignedWorkerId = e.target.value||null;
       log(`Job ${j.id} assigned to ${j.assignedWorkerId?state.workers[j.assignedWorkerId].name:'nobody'}.`);
-      renderAll();
+      queueSave(); renderAll();
     };
-    if(j.history && j.history.length>0){
-      const undoBtn = mkSmallBtn('Undo last entry', ()=>{
-        if(undoLastEntry(j.id)){ toast('Last entry reversed — inventory rolled back.'); renderAll(); }
-      }, 'ghost');
-      card.querySelector('.ticket-body').appendChild(undoBtn);
+    const btnRow = document.createElement('div'); btnRow.style.cssText='display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;';
+    if(j.status!=='done'){
+      btnRow.appendChild(mkSmallBtn('Log completion', ()=> openAdminCompleteModal(j)));
+      btnRow.appendChild(mkSmallBtn('Edit target qty', ()=> openEditJobModal(j), 'ghost'));
     }
+    if(j.history && j.history.length>0){
+      btnRow.appendChild(mkSmallBtn('Undo last entry', ()=>{
+        if(undoLastEntry(j.id)){ toast('Last entry reversed — inventory rolled back.'); renderAll(); }
+      }, 'ghost'));
+    }
+    btnRow.appendChild(mkSmallBtn('Delete job', ()=>{
+      const msg = j.history && j.history.length>0
+        ? `Delete ${j.id}? It has logged progress — deleting will reverse those inventory changes.`
+        : `Delete ${j.id}? This can't be undone.`;
+      if(confirm(msg)){ deleteJob(j.id); toast('Job deleted.'); renderAll(); }
+    }, 'danger'));
+    card.querySelector('.ticket-body').appendChild(btnRow);
     el.appendChild(card);
   });
   return el;
@@ -1161,8 +1397,91 @@ function openManualJobModal(prefillItemId, prefillQty){
     const job = createJob(recipeId, qty, null);
     job.assignedWorkerId = workerId;
     log(`Manual job created: ${state.recipes[recipeId].name} × ${qty}${workerId?' — assigned to '+state.workers[workerId].name:''}`);
-    closeModal(); ui.tab='jobs'; renderAll();
+    closeModal(); queueSave(); ui.tab='jobs'; renderAll();
   };
+}
+
+function openEditJobModal(job){
+  const r = job.recipeSnapshot;
+  const body = document.createElement('div');
+  body.innerHTML = `<h3>Edit Job — ${escapeHtml(r.name)}</h3>
+    <div class="hint mb">${job.id}${job.orderId?' · order '+job.orderId:' · manual'}. Already completed: ${job.completedQty}.</div>
+    <div class="field"><label>Target quantity</label><input type="number" id="f-target" value="${job.targetQty}" min="${job.completedQty}"></div>
+    <div class="modal-actions"><button class="btn ghost" id="f-cancel">Cancel</button><button class="btn primary" id="f-save">Save</button></div>`;
+  openModal(body);
+  document.getElementById('f-cancel').onclick = closeModal;
+  document.getElementById('f-save').onclick = ()=>{
+    const val = parseInt(document.getElementById('f-target').value)||0;
+    if(val<job.completedQty){ toast(`Can't set target below the ${job.completedQty} already completed.`, true); return; }
+    if(setJobTargetQty(job.id, val)){ toast('Job updated.'); closeModal(); renderAll(); }
+  };
+}
+
+function openAdminCompleteModal(job){
+  const r = job.recipeSnapshot;
+  const out = state.items[r.outputItemId];
+  const body = document.createElement('div');
+  body.innerHTML = `<h3>Log Completion — ${escapeHtml(r.name)}</h3>
+    <div class="hint mb">${job.id} · logging on behalf of a worker who can't do it themselves.</div>`;
+  openModal(body);
+
+  if(!r.isCutting){
+    const cap = maxCompletable(job);
+    const wrap = document.createElement('div');
+    if(cap<=0){
+      wrap.innerHTML = `<div class="hint" style="color:var(--red)">Stock insufficient — can't log any units right now.</div>`;
+    } else {
+      wrap.innerHTML = `<div class="field"><label>Quantity to log (up to ${cap})</label><input type="number" id="f-qty" value="${cap}" min="1" max="${cap}"></div>`;
+    }
+    body.appendChild(wrap);
+    const actions = document.createElement('div'); actions.className='modal-actions';
+    actions.innerHTML = `<button class="btn ghost" id="f-cancel">Cancel</button><button class="btn primary" id="f-save" ${cap<=0?'disabled':''}>Log Complete</button>`;
+    body.appendChild(actions);
+    document.getElementById('f-cancel').onclick = closeModal;
+    if(cap>0) document.getElementById('f-save').onclick = ()=>{
+      const q = Math.max(1, Math.min(cap, parseInt(document.getElementById('f-qty').value)||0));
+      if(completeJob(job.id, q)){ toast(`+${q} ${out.name} — inventory synced.`); closeModal(); renderAll(); }
+    };
+  } else {
+    const rawItem = state.items[r.inputs[0].itemId];
+    const wrap = document.createElement('div');
+    wrap.innerHTML = `<div class="field"><label>Beams used (${rawItem.qty} ${escapeHtml(rawItem.name)} available)</label><input type="number" id="f-beams" min="0" max="${rawItem.qty}" value="1"></div>
+      <label>Resulting pieces</label><div id="out-lines-wrap"></div>
+      <button class="btn small" id="f-addline" type="button">+ Add resulting piece</button>
+      <div class="field" style="margin-top:8px;"><label>Note (optional)</label><input type="text" id="f-note"></div>`;
+    body.appendChild(wrap);
+    const actions = document.createElement('div'); actions.className='modal-actions';
+    actions.innerHTML = `<button class="btn ghost" id="f-cancel">Cancel</button><button class="btn primary" id="f-save">Submit Cut & Sync Inventory</button>`;
+    body.appendChild(actions);
+
+    const compOptions = Object.values(state.items).filter(i=>i.type==='component' || i.type==='raw');
+    let outLines = [{itemId: compOptions[0]?compOptions[0].id:'', qty:0}];
+    const outLinesWrap = document.getElementById('out-lines-wrap');
+    function drawOutLines(){
+      outLinesWrap.innerHTML='';
+      outLines.forEach((ol,idx)=>{
+        const row = document.createElement('div'); row.className='input-line';
+        const cascadeWrap = document.createElement('div'); cascadeWrap.style.flex='2';
+        cascadeWrap.appendChild(mkCascadeSelect(itemPool(compOptions), ol.itemId, id=> outLines[idx].itemId=id));
+        const qtyInput = document.createElement('input'); qtyInput.type='number'; qtyInput.min='0'; qtyInput.value=ol.qty; qtyInput.style.flex='1';
+        qtyInput.onchange = e=> outLines[idx].qty = parseInt(e.target.value)||0;
+        const rm = document.createElement('button'); rm.className='btn small danger'; rm.type='button'; rm.textContent='×';
+        rm.onclick = ()=>{ outLines.splice(idx,1); drawOutLines(); };
+        row.appendChild(cascadeWrap); row.appendChild(qtyInput); row.appendChild(rm);
+        outLinesWrap.appendChild(row);
+      });
+    }
+    drawOutLines();
+    document.getElementById('f-addline').onclick = ()=>{ outLines.push({itemId: compOptions[0]?compOptions[0].id:'', qty:0}); drawOutLines(); };
+    document.getElementById('f-cancel').onclick = closeModal;
+    document.getElementById('f-save').onclick = ()=>{
+      const beams = parseInt(document.getElementById('f-beams').value)||0;
+      const note = document.getElementById('f-note').value.trim();
+      if(beams<=0){ toast('Enter beams used.', true); return; }
+      if(beams>rawItem.qty){ toast('Not enough beams in stock for that.', true); return; }
+      if(submitCuttingRun(job.id, beams, outLines, note)){ toast('Cut logged — inventory synced.'); closeModal(); renderAll(); }
+    };
+  }
 }
 
 /* ---------- Requests Panel ---------- */
@@ -1176,21 +1495,92 @@ function renderRequestsPanel(){
   reqs.forEach(rq=>{
     const it = state.items[rq.itemId];
     const w = rq.workerId?state.workers[rq.workerId]:null;
+    const recipe = recipeForOutput(rq.itemId);
     const card = document.createElement('div'); card.className='card';
     card.innerHTML = `<div class="flex-between"><h3>${escapeHtml(it.name)} — short by ${rq.qty} ${it.unit}</h3><span class="tag ${rq.status==='open'?'cut':'product'}">${rq.status}</span></div>
       <div class="hint mb">Requested by ${w?escapeHtml(w.name):'unknown'} on ${new Date(rq.createdAt).toLocaleString()}${rq.note?' — "'+escapeHtml(rq.note)+'"':''}</div>`;
     if(rq.status==='open'){
-      const btn = document.createElement('button'); btn.className='btn primary small'; btn.textContent='Create job to resolve';
-      btn.onclick = ()=>{ rq.status='resolved'; openManualJobModal(rq.itemId, rq.qty); log(`Request resolved via new job — ${it.name}`); };
-      card.appendChild(btn);
-      card.appendChild(mkSmallBtn('Dismiss', ()=>{ rq.status='resolved'; log(`Request dismissed — ${it.name}`); renderAll(); }, 'ghost'));
+      if(recipe){
+        const btn = document.createElement('button'); btn.className='btn primary small'; btn.textContent='Create job to resolve';
+        btn.onclick = ()=>{ rq.status='resolved'; openManualJobModal(rq.itemId, rq.qty); log(`Request resolved via new job — ${it.name}`); };
+        card.appendChild(btn);
+      } else {
+        const btn = document.createElement('button'); btn.className='btn primary small'; btn.textContent='Receive stock';
+        btn.onclick = ()=> openReceiveStockModal(rq);
+        card.appendChild(btn);
+      }
+      card.appendChild(mkSmallBtn('Dismiss', ()=>{ rq.status='resolved'; log(`Request dismissed — ${it.name}`); queueSave(); renderAll(); }, 'ghost'));
     }
     el.appendChild(card);
   });
   return el;
 }
 
+function openReceiveStockModal(rq){
+  const it = state.items[rq.itemId];
+  const body = document.createElement('div');
+  body.innerHTML = `<h3>Receive Stock — ${escapeHtml(it.name)}</h3>
+    <div class="hint mb">${it.name} is a raw material with no recipe — this isn't something a job can produce, it's purchased. Log what came in.</div>
+    <div class="field"><label>Quantity received</label><input type="number" id="f-qty" value="${rq.qty}" min="1"></div>
+    <div class="modal-actions"><button class="btn ghost" id="f-cancel">Cancel</button><button class="btn primary" id="f-save">Add to Stock</button></div>`;
+  openModal(body);
+  document.getElementById('f-cancel').onclick = closeModal;
+  document.getElementById('f-save').onclick = ()=>{
+    const qty = parseInt(document.getElementById('f-qty').value)||0;
+    if(qty<=0) return;
+    it.qty += qty;
+    rq.status = 'resolved';
+    log(`Received ${qty} ${it.unit} of ${it.name} — request resolved.`);
+    closeModal(); queueSave(); toast(`+${qty} ${it.name} added to stock.`); renderAll();
+  };
+}
+
 /* ---------- Workers Panel ---------- */
+function renderAdminsPanel(){
+  const el = document.createElement('div');
+  const head = document.createElement('div'); head.className='panel-head';
+  head.innerHTML = `<div><h2>Admins</h2><p>Each admin signs in to the Admin Console with their own name and password.</p></div>`;
+  el.appendChild(head);
+  const card = document.createElement('div'); card.className='card';
+  const list = document.createElement('div');
+  const admins = Object.values(state.admins);
+  admins.forEach(a=>{
+    const row = document.createElement('div'); row.className='flex-between'; row.style.padding='8px 0'; row.style.borderBottom='1px solid var(--bg-2)';
+    row.innerHTML = `<div>${escapeHtml(a.name)} ${a.id===ui.adminId?'<span class="hint">(you)</span>':''}</div>`;
+    const actions = document.createElement('div');
+    actions.appendChild(mkSmallBtn('Reset Password', ()=>{
+      const np = prompt(`New password for ${a.name} (min 4 characters):`);
+      if(np===null) return;
+      if(np.trim().length<4){ toast('Password too short.', true); return; }
+      a.password = np.trim(); log(`Password reset for admin ${a.name}.`); queueSave(); toast('Password updated.');
+    }));
+    if(admins.length>1 && a.id!==ui.adminId){
+      actions.appendChild(mkSmallBtn('Remove', ()=>{
+        if(!confirm(`Remove admin ${a.name}? They won't be able to sign in anymore.`)) return;
+        delete state.admins[a.id]; log(`Admin removed: ${a.name}`); queueSave(); renderAll();
+      }, 'danger'));
+    }
+    row.appendChild(actions);
+    list.appendChild(row);
+  });
+  card.appendChild(list);
+  const addRow = document.createElement('div'); addRow.className='row'; addRow.style.marginTop='14px';
+  addRow.innerHTML = `<input type="text" id="f-aname" placeholder="Admin name"><input type="password" id="f-apw" placeholder="Password (min 4 chars)">`;
+  const addBtn = document.createElement('button'); addBtn.className='btn primary'; addBtn.textContent='+ Add';
+  addBtn.onclick = ()=>{
+    const name = document.getElementById('f-aname').value.trim();
+    const pw = document.getElementById('f-apw').value;
+    if(!name){ toast('Enter a name.', true); return; }
+    if(pw.trim().length<4){ toast('Password too short — use at least 4 characters.', true); return; }
+    const id = nid('adm'); state.admins[id]={id,name,password:pw.trim()};
+    log(`Admin added: ${name}`); queueSave(); renderAll();
+  };
+  addRow.appendChild(addBtn);
+  card.appendChild(addRow);
+  el.appendChild(card);
+  return el;
+}
+
 function renderWorkersPanel(){
   const el = document.createElement('div');
   const head = document.createElement('div'); head.className='panel-head';
@@ -1205,9 +1595,9 @@ function renderWorkersPanel(){
     const actions = document.createElement('div');
     actions.appendChild(mkSmallBtn('Reset PIN', ()=>{
       const np = prompt(`New 4-digit PIN for ${w.name}:`, w.pin||'0000');
-      if(np){ w.pin = np.trim(); log(`PIN reset for ${w.name}`); renderAll(); }
+      if(np){ w.pin = np.trim(); log(`PIN reset for ${w.name}`); queueSave(); renderAll(); }
     }));
-    actions.appendChild(mkSmallBtn('Remove', ()=>{ delete state.workers[w.id]; log(`Worker removed: ${w.name}`); renderAll(); }, 'danger'));
+    actions.appendChild(mkSmallBtn('Remove', ()=>{ delete state.workers[w.id]; log(`Worker removed: ${w.name}`); queueSave(); renderAll(); }, 'danger'));
     row.appendChild(actions);
     list.appendChild(row);
   });
@@ -1220,7 +1610,7 @@ function renderWorkersPanel(){
     const pin = document.getElementById('f-wpin').value.trim() || '0000';
     if(!name) return;
     const id = nid('w'); state.workers[id]={id,name,pin};
-    log(`Worker added: ${name}`); renderAll();
+    log(`Worker added: ${name}`); queueSave(); renderAll();
   };
   addRow.appendChild(addBtn);
   card.appendChild(addRow);
@@ -1239,8 +1629,8 @@ function renderLogPanel(){
   el.appendChild(card);
 
   const secCard = document.createElement('div'); secCard.className='card';
-  secCard.innerHTML = `<h3>Security</h3><div class="hint mb">The Worker Floor and Admin Console are separate logins — a worker's name+PIN cannot open this console. Change the admin password from its default now if you haven't already.</div>`;
-  const pwBtn = document.createElement('button'); pwBtn.className='btn small'; pwBtn.textContent='Change Admin Password';
+  secCard.innerHTML = `<h3>Security</h3><div class="hint mb">The Worker Floor and Admin Console are separate logins — a worker's name+PIN cannot open this console, and each admin now has their own named login. Manage other admins from the Admins tab.</div>`;
+  const pwBtn = document.createElement('button'); pwBtn.className='btn small'; pwBtn.textContent='Change My Password';
   pwBtn.onclick = changeAdminPassword;
   secCard.appendChild(pwBtn);
   el.appendChild(secCard);
@@ -1275,7 +1665,7 @@ function renderWorker(){
         const wid = document.getElementById('li-worker').value;
         const pin = document.getElementById('li-pin').value.trim();
         const w = state.workers[wid];
-        if(w && w.pin===pin){ ui.workerId=wid; ui.workerLoggedIn=true; ui.workerLoginError=''; renderAll(); }
+        if(w && w.pin===pin){ ui.workerId=wid; ui.workerLoggedIn=true; ui.workerLoginError=''; saveSession(); renderAll(); }
         else { ui.workerLoginError='Incorrect PIN.'; renderAll(); }
       };
       document.getElementById('li-submit').onclick = submit;
@@ -1288,7 +1678,7 @@ function renderWorker(){
   const sessionBar = document.createElement('div'); sessionBar.className='session-bar';
   sessionBar.innerHTML = `<div><b>${escapeHtml(worker?worker.name:'')}</b> <span class="hint">signed in</span></div>`;
   const outBtn = document.createElement('button'); outBtn.className='btn small ghost'; outBtn.textContent='Sign Out';
-  outBtn.onclick = ()=>{ ui.workerLoggedIn=false; ui.workerId=null; renderAll(); };
+  outBtn.onclick = ()=>{ ui.workerLoggedIn=false; ui.workerId=null; clearSession(); renderAll(); };
   sessionBar.appendChild(outBtn);
   wrap.appendChild(sessionBar);
 
@@ -1310,21 +1700,22 @@ function renderWorkerJobCard(j){
   const blocked = cap<=0;
   const card = document.createElement('div'); card.className = `ticket status-${blocked?'blocked':'open'}`;
   const body = document.createElement('div'); body.className='ticket-body';
-  const progLabel = r.isCutting ? `${j.completedQty} / ${j.targetQty} beams cut` : `${j.completedQty} / ${j.targetQty} ${escapeHtml(out?out.name:'')}`;
+  const progLabel = `${j.completedQty} / ${j.targetQty} ${escapeHtml(out?out.name:'')}`;
+  const materialLine = r.isCutting ? `<div class="hint" style="margin-top:2px;">Material used so far: ${j.materialUsed||0} × ${escapeHtml(state.items[r.inputs[0].itemId]?state.items[r.inputs[0].itemId].name:'')}</div>` : '';
 
   body.innerHTML = `<div class="ticket-top">
       <div><h4>${escapeHtml(r.name)}</h4><div class="ticket-id">${j.id}</div></div>
       <span class="stamp ${blocked?'blocked':'open'}">${blocked?'BLOCKED':'OPEN'}</span>
     </div>
     <div class="progress-wrap"><div class="progress-bar"><div class="progress-fill" style="width:${Math.round(j.completedQty/j.targetQty*100)}%"></div></div>
-      <div class="progress-label">${progLabel}</div></div>`;
+      <div class="progress-label">${progLabel}</div>${materialLine}</div>`;
 
   if(!r.isCutting){
     const reqList = document.createElement('div'); reqList.className='req-list';
     r.inputs.forEach(inp=>{
-      const it = state.items[inp.itemId]; const needed = inp.qty; const have = it.qty; const short = have < needed;
+      const it = state.items[inp.itemId]; const needed = inp.qty; const have = availableQty(inp.itemId, j.id); const short = have < needed;
       const line = document.createElement('div'); line.className='req-line';
-      line.innerHTML = `<span>${escapeHtml(it.name)} <span class="hint">(${needed}/unit)</span></span><span class="${short?'short':'have'}">${have} in stock</span>`;
+      line.innerHTML = `<span>${escapeHtml(it.name)} <span class="hint">(${needed}/unit)</span></span><span class="${short?'short':'have'}">${have} available</span>`;
       reqList.appendChild(line);
     });
     body.appendChild(reqList);
@@ -1408,14 +1799,15 @@ function renderWorkerJobCard(j){
 }
 
 function openReplenishModal(job, recipe){
-  const shortages = recipe.inputs.filter(inp => state.items[inp.itemId].qty < inp.qty);
+  const shortages = recipe.inputs.filter(inp => availableQty(inp.itemId, job.id) < inp.qty);
   let itemId = shortages[0] ? shortages[0].itemId : null;
   const body = document.createElement('div');
   body.innerHTML = `<h3>Request More Stock</h3>
+    ${shortages.length===0?'<div class="hint mb">Nothing is short on raw stock — this job may be waiting on material another open job has reserved. Check the Jobs tab.</div>':''}
     <div class="field"><label>Item short</label><div id="f-item-wrap"></div></div>
     <div class="field"><label>Quantity needed</label><input type="number" id="f-qty" value="10" min="1"></div>
     <div class="field"><label>Note (optional)</label><input type="text" id="f-note" placeholder="e.g. need for 3 more back-part assemblies"></div>
-    <div class="modal-actions"><button class="btn ghost" id="f-cancel">Cancel</button><button class="btn primary" id="f-send">Send to Manager</button></div>`;
+    <div class="modal-actions"><button class="btn ghost" id="f-cancel">Cancel</button><button class="btn primary" id="f-send" ${shortages.length===0?'disabled':''}>Send to Manager</button></div>`;
   openModal(body);
   document.getElementById('f-item-wrap').appendChild(mkCascadeSelect(itemPool(shortages.map(s=>state.items[s.itemId])), itemId, id=>itemId=id));
   document.getElementById('f-cancel').onclick = closeModal;
@@ -1426,7 +1818,7 @@ function openReplenishModal(job, recipe){
     const id = nid('req');
     state.requests[id] = {id, itemId, qty, note, jobId:job.id, workerId:ui.workerId, status:'open', createdAt:new Date().toISOString()};
     log(`Replenishment requested by ${state.workers[ui.workerId].name}: ${qty} × ${state.items[itemId].name}`);
-    closeModal(); toast('Request sent to manager.'); renderAll();
+    closeModal(); queueSave(); toast('Request sent to manager.'); renderAll();
   };
 }
 
@@ -1726,7 +2118,7 @@ function openImportExcelModal(){
       msg.push(`${r.recipesCreated} recipe(s) created, ${r.recipesUpdated} updated, ${r.itemsCreated} new item(s) from recipes`);
     }
     log(`Excel import: ${msg.join('; ')}.`);
-    closeModal(); ui.tab='inventory'; renderAll();
+    closeModal(); queueSave(); ui.tab='inventory'; renderAll();
     toast(`Imported — ${msg.join('; ')}.`);
   };
 }
