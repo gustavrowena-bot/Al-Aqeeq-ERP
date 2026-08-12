@@ -4,7 +4,7 @@ let state = null;
 let saveTimer = null;
 
 function blankState(){
-  return { items:{}, recipes:{}, workers:{}, admins:{}, orders:{}, jobs:{}, requests:{}, txlog:[], seq:1, initialized:false };
+  return { items:{}, recipes:{}, workers:{}, admins:{}, orders:{}, jobs:{}, requests:{}, schedule:{}, txlog:[], seq:1, initialized:false };
 }
 function nid(prefix){ state.seq=(state.seq||1)+1; return prefix+'-'+state.seq.toString(36); }
 
@@ -67,6 +67,7 @@ async function loadState(){
     // upgrade path for states saved before multi-admin existed
     state.admins = { 'admin-default': { id:'admin-default', name:'Admin', password: state.adminPassword || 'admin123' } };
   }
+  if(!state.schedule) state.schedule = {}; // upgrade path for states saved before scheduling existed
   restoreSession();
   renderAll();
 }
@@ -80,6 +81,127 @@ function queueSave(){
 function log(text){
   state.txlog.unshift({ts:new Date().toLocaleString(), text});
   if(state.txlog.length>400) state.txlog.length=400;
+}
+
+function todayStr(){ return new Date().toISOString().slice(0,10); }
+
+function timeToMinutes(hhmm){ const [h,m] = hhmm.split(':').map(Number); return h*60+m; }
+function minutesToLabel(mins){
+  const h = Math.floor(mins/60), m = mins%60;
+  const ap = h>=12 ? 'PM':'AM'; const h12 = h%12===0?12:h%12;
+  return `${h12}:${String(m).padStart(2,'0')} ${ap}`;
+}
+
+function saveTask(task){
+  // task: {id?, workerId, date, startTime, endTime, title, recipeId, detail, notes, producedQty, producedUnit}
+  if(task.endTime<=task.startTime){ return {ok:false, error:'End time must be after start time.'}; }
+  if(!task.title || !task.title.trim()){ return {ok:false, error:'Title is required.'}; }
+  if(task.id){
+    const existing = state.schedule[task.id];
+    if(!existing) return {ok:false, error:'Task not found.'};
+    Object.assign(existing, task);
+  } else {
+    task.id = nid('task');
+    state.schedule[task.id] = task;
+  }
+  log(`Scheduled: ${task.title} — ${state.workers[task.workerId]?state.workers[task.workerId].name:'?'} ${task.startTime}-${task.endTime} on ${task.date}.`);
+  queueSave();
+  return {ok:true, id:task.id};
+}
+// Handles assigning ONE task to MULTIPLE workers at once. If editing an
+// existing task, the first selected worker updates that same record (so
+// its history/id is preserved); any additional selected workers get their
+// own new copy of the same task. Each worker still logs their own output
+// independently — this just avoids re-typing the same task N times.
+function saveTaskForWorkers(taskBase, workerIds){
+  if(!workerIds || workerIds.length===0) return {ok:false, error:'Select at least one worker.'};
+  const results = [];
+  workerIds.forEach((wid, idx)=>{
+    const useExistingId = idx===0 && taskBase.id;
+    const payload = Object.assign({}, taskBase, { workerId: wid, id: useExistingId ? taskBase.id : null });
+    const res = saveTask(payload);
+    results.push(res);
+  });
+  const failed = results.find(r=>!r.ok);
+  if(failed) return failed;
+  return {ok:true, ids:results.map(r=>r.id)};
+}
+// Creates a brand-new item on the fly (used when a task produces something
+// not yet in the system). Returns the new item's id.
+function createItemQuick(name, type, unit){
+  const id = nid('item');
+  state.items[id] = { id, name, type: type||'component', family:name, variant:'', unit: unit||'pcs', qty:0, category:'' };
+  log(`New item created from task logging: ${name} (${type||'component'}).`);
+  return id;
+}
+
+// Logging output on a task has three possible effects, depending on how
+// the task is set up:
+//  - recipeId set  → real production, identical math to completeJob(): the
+//    recipe's inputs are deducted (respecting the same stock-reservation
+//    rules Jobs already use) and the recipe's output item is credited.
+//  - outputItemId set (no recipe) → that item's stock is simply credited —
+//    there's no known BOM for it yet, so nothing is deducted.
+//  - neither set → purely descriptive (e.g. "Cleaning"); no inventory effect.
+function logTaskOutput(taskId, qty){
+  const t = state.schedule[taskId];
+  if(!t) return {ok:false, error:'Task not found.'};
+  if(isNaN(qty) || qty<0) return {ok:false, error:'Enter a valid quantity.'};
+
+  if(t.recipeId && state.recipes[t.recipeId]){
+    const r = state.recipes[t.recipeId];
+    if(r.isCutting){
+      return {ok:false, error:'This task is linked to a cutting recipe — log cutting runs from the Jobs tab instead, since cutting needs a beams-used entry too.'};
+    }
+    for(const inp of r.inputs){
+      const avail = availableQty(inp.itemId);
+      const needed = inp.qty*qty;
+      if(needed>avail){
+        const itemName = state.items[inp.itemId]?state.items[inp.itemId].name:inp.itemId;
+        return {ok:false, error:`Not enough ${itemName} — need ${needed}, only ${avail} available.`};
+      }
+    }
+    r.inputs.forEach(inp=>{ state.items[inp.itemId].qty -= inp.qty*qty; });
+    state.items[r.outputItemId].qty += qty;
+    t.producedQty = qty;
+    log(`${t.title} (${state.workers[t.workerId]?state.workers[t.workerId].name:'?'}): +${qty} ${state.items[r.outputItemId].name} — inputs deducted per recipe.`);
+  } else if(t.outputItemId && state.items[t.outputItemId]){
+    state.items[t.outputItemId].qty += qty;
+    t.producedQty = qty;
+    log(`${t.title} (${state.workers[t.workerId]?state.workers[t.workerId].name:'?'}): +${qty} ${state.items[t.outputItemId].name} added to stock.`);
+  } else {
+    t.producedQty = qty;
+    log(`${t.title} (${state.workers[t.workerId]?state.workers[t.workerId].name:'?'}): logged ${qty}${t.producedUnit?' '+t.producedUnit:''} — descriptive only, no linked item.`);
+  }
+  queueSave();
+  return {ok:true};
+}
+
+// Reverses exactly what logTaskOutput did, then clears the logged qty —
+// lets a mistake be corrected instead of stacking double-counted stock.
+function clearTaskOutput(taskId){
+  const t = state.schedule[taskId];
+  if(!t || t.producedQty===null || t.producedQty===undefined) return {ok:false, error:'Nothing logged yet.'};
+  const qty = t.producedQty;
+  if(t.recipeId && state.recipes[t.recipeId]){
+    const r = state.recipes[t.recipeId];
+    r.inputs.forEach(inp=>{ if(state.items[inp.itemId]) state.items[inp.itemId].qty += inp.qty*qty; });
+    if(state.items[r.outputItemId]) state.items[r.outputItemId].qty -= qty;
+  } else if(t.outputItemId && state.items[t.outputItemId]){
+    state.items[t.outputItemId].qty -= qty;
+  }
+  t.producedQty = null;
+  log(`${t.title}: output log cleared, inventory reversed.`);
+  queueSave();
+  return {ok:true};
+}
+function deleteTask(taskId){
+  const t = state.schedule[taskId];
+  if(!t) return false;
+  delete state.schedule[taskId];
+  log(`Schedule task deleted: ${t.title}`);
+  queueSave();
+  return true;
 }
 
 function changeAdminPassword(){
@@ -109,7 +231,8 @@ function clearAllData(){
   ui = { role:'admin', tab:'log', workerId:null, workerLoggedIn:false, workerLoginError:'', adminLoggedIn:true, adminId:keepAdminId, adminLoginError:'',
     recipeSearch:'', recipeFamily:'all', recipeCategory:'all', recipeCollapsed:{},
     invSearch:'', invType:'all', invCategory:'all', invFamily:'all', invSortKey:'name', invSortDir:'asc',
-    invBuildProductId:null, invBuildQty:1, invBuildDismissed:false, jobsStatus:'active', jobsFrom:'', jobsTo:'' };
+    invBuildProductId:null, invBuildQty:1, invBuildDismissed:false, jobsStatus:'active', jobsFrom:'', jobsTo:'',
+    reportsFrom: new Date(Date.now()-6*24*60*60*1000).toISOString().slice(0,10), reportsTo: new Date().toISOString().slice(0,10), reportsView:'overview', scheduleDate: new Date().toISOString().slice(0,10) };
   renderAll();
   toast('All data cleared.');
 }
@@ -334,7 +457,7 @@ function maxCompletable(job){
   return Math.max(0, Math.min(remaining, maxByStock));
 }
 
-function completeJob(jobId, qty){
+function completeJob(jobId, qty, workerId){
   const job = state.jobs[jobId];
   const r = job.recipeSnapshot;
   const cap = maxCompletable(job);
@@ -346,13 +469,13 @@ function completeJob(jobId, qty){
   job.completedQty += qty;
   const wasDone = job.completedQty>=job.targetQty;
   if(wasDone) job.status='done';
-  job.history.push({ts:new Date().toISOString(), type:'complete', qty, inputsUsed, outputItemId:r.outputItemId, outputQty:qty, closedJob:wasDone});
+  job.history.push({ts:new Date().toISOString(), type:'complete', qty, inputsUsed, outputItemId:r.outputItemId, outputQty:qty, closedJob:wasDone, workerId:workerId||null});
   log(`Job ${job.id} (${r.name}): +${qty} ${state.items[r.outputItemId].name} completed. Inventory synced.`);
   queueSave();
   return true;
 }
 
-function submitCuttingRun(jobId, beamsUsed, outputs, scrapNote){
+function submitCuttingRun(jobId, beamsUsed, outputs, scrapNote, workerId){
   const job = state.jobs[jobId];
   const r = job.recipeSnapshot;
   const rawItemId = r.inputs[0].itemId;
@@ -369,7 +492,7 @@ function submitCuttingRun(jobId, beamsUsed, outputs, scrapNote){
   job.materialUsed = (job.materialUsed||0) + beamsUsed;
   const wasDone = job.completedQty>=job.targetQty;
   if(wasDone) job.status='done';
-  job.history.push({ts:new Date().toISOString(), type:'cut', beamsUsed, rawItemId, outputs:appliedOutputs, producedTarget, note:scrapNote||'', closedJob:wasDone});
+  job.history.push({ts:new Date().toISOString(), type:'cut', beamsUsed, rawItemId, outputs:appliedOutputs, producedTarget, note:scrapNote||'', closedJob:wasDone, workerId:workerId||null});
   log(`Job ${job.id} (cutting): -${beamsUsed} ${rawItem.name}; produced ${appliedOutputs.map(o=>o.qty+' '+state.items[o.itemId].name).join(', ')||'nothing'}.${scrapNote?' Note: '+scrapNote:''}`);
   queueSave();
   return true;
@@ -432,7 +555,8 @@ let ui = { role:'admin', tab:'inventory', workerId:null, workerLoggedIn:false, w
   recipeSearch:'', recipeFamily:'all', recipeCategory:'all', recipeCollapsed:{},
   invSearch:'', invType:'all', invCategory:'all', invFamily:'all', invSortKey:'name', invSortDir:'asc',
   invBuildProductId:null, invBuildQty:1, invBuildDismissed:false,
-  jobsStatus:'active', jobsFrom:'', jobsTo:'' };
+  jobsStatus:'active', jobsFrom:'', jobsTo:'',
+  reportsFrom: new Date(Date.now()-6*24*60*60*1000).toISOString().slice(0,10), reportsTo: new Date().toISOString().slice(0,10), reportsView:'overview', scheduleDate: new Date().toISOString().slice(0,10) };
 
 function toast(msg, isErr){
   const root = document.getElementById('toast-root');
@@ -449,18 +573,23 @@ function renderAll(){
   document.getElementById('btn-worker').classList.toggle('active', ui.role==='worker');
   renderTicker();
   const layout = document.getElementById('layout');
+  // Capture these BEFORE clearing the DOM below — wiping layout.innerHTML
+  // synchronously fires a native blur event on whatever's currently
+  // focused, which would otherwise flip these flags to false right before
+  // we check them, silently breaking focus restoration on every render.
+  const wasRecipeSearchFocused = ui.recipeSearchFocused;
+  const wasInvSearchFocused = ui.invSearchFocused;
   layout.innerHTML='';
   if(ui.role==='admin'){ layout.appendChild(renderAdmin()); }
   else{ layout.appendChild(renderWorker()); }
-  if(ui.role==='admin' && ui.tab==='recipes' && ui.recipeSearchFocused){
+  if(ui.role==='admin' && ui.tab==='recipes' && wasRecipeSearchFocused){
     const si = layout.querySelector('.search-bar input');
-    if(si){ si.focus(); const v=si.value; si.setSelectionRange(v.length, v.length); }
+    if(si){ si.focus(); const v=si.value; si.setSelectionRange(v.length, v.length); ui.recipeSearchFocused=true; }
   }
-  if(ui.role==='admin' && ui.tab==='inventory' && ui.invSearchFocused){
+  if(ui.role==='admin' && ui.tab==='inventory' && wasInvSearchFocused){
     const si = layout.querySelector('.search-bar input');
-    if(si){ si.focus(); const v=si.value; si.setSelectionRange(v.length, v.length); }
+    if(si){ si.focus(); const v=si.value; si.setSelectionRange(v.length, v.length); ui.invSearchFocused=true; }
   }
-  queueSave();
 }
 function renderTicker(){
   const low = Object.values(state.items).filter(i=> i.type!=='product' && lowStockThreshold(i));
@@ -493,6 +622,8 @@ function renderAdmin(){
     ['orders','Orders', Object.keys(state.orders).length],
     ['jobs','Jobs', Object.values(state.jobs).filter(j=>j.status==='open').length],
     ['requests','Requests', Object.values(state.requests).filter(r=>r.status==='open').length],
+    ['reports','Reports', null],
+    ['schedule','Schedule', null],
     ['workers','Workers', Object.keys(state.workers).length],
     ['admins','Admins', Object.keys(state.admins).length],
     ['log','Activity Log', null],
@@ -505,7 +636,7 @@ function renderAdmin(){
   });
   wrap.appendChild(tabs);
   const main = document.createElement('div'); main.className='main';
-  const renderers = { inventory:renderInventoryPanel, recipes:renderRecipesPanel, orders:renderOrdersPanel, jobs:renderJobsPanel, requests:renderRequestsPanel, workers:renderWorkersPanel, admins:renderAdminsPanel, log:renderLogPanel };
+  const renderers = { inventory:renderInventoryPanel, recipes:renderRecipesPanel, orders:renderOrdersPanel, jobs:renderJobsPanel, requests:renderRequestsPanel, reports:renderReportsPanel, schedule:renderSchedulePanel, workers:renderWorkersPanel, admins:renderAdminsPanel, log:renderLogPanel };
   main.appendChild(renderers[ui.tab]());
   wrap.appendChild(main);
   return wrap;
@@ -780,7 +911,7 @@ function openItemModal(existing){
       </div>
       <div class="field"><label>Unit</label><input type="text" id="f-unit" value="${existing?existing.unit:'pcs'}"></div>
     </div>
-    <div class="field"><label>Stock on hand${isNew?'':' (edit to correct a count)'}</label><input type="number" id="f-qty" value="${existing?existing.qty:0}"></div>
+    <div class="field"><label>Stock on hand${isNew?'':' (edit to correct a count)'}</label><input type="number" id="f-qty" value="${existing?existing.qty:0}" min="0"></div>
     <div class="hint">${isNew?'Group variants under the same Family (e.g. Family "Rail", Variant "4m") so they sit together in Inventory and appear as one dropdown-with-sizes everywhere you pick a Rail.':'Manual edits are logged for traceability.'}</div>
     <div class="modal-actions">
       ${existing?'<button class="btn danger" id="f-del">Delete</button>':'<span></span>'}
@@ -818,6 +949,7 @@ function openItemModal(existing){
     const unit = document.getElementById('f-unit').value.trim()||'pcs';
     const qty = parseFloat(document.getElementById('f-qty').value)||0;
     if(!name){ toast('Name is required.', true); return; }
+    if(qty<0){ toast('Stock can\'t be negative.', true); return; }
     if(isNew){
       const id = nid('item');
       state.items[id] = {id,name,type,family,variant,category,unit,qty};
@@ -1198,6 +1330,17 @@ function openRecipeModal(existing){
 }
 
 /* ---------- Orders Panel ---------- */
+function deleteOrder(orderId){
+  const order = state.orders[orderId];
+  if(!order) return false;
+  const jobCount = (order.jobIds||[]).length;
+  (order.jobIds||[]).forEach(jobId=>{ if(state.jobs[jobId]) deleteJob(jobId); });
+  delete state.orders[orderId];
+  log(`Order ${orderId} deleted, along with its ${jobCount} job(s). Any inventory already produced by those jobs was reversed.`);
+  queueSave();
+  return true;
+}
+
 function renderOrdersPanel(){
   const el = document.createElement('div');
   const head = document.createElement('div'); head.className='panel-head';
@@ -1217,13 +1360,40 @@ function renderOrdersPanel(){
     card.innerHTML = `<div class="flex-between"><h3>${o.qty} × ${product?escapeHtml(product.name):'?'}</h3><span class="hint">${new Date(o.createdAt).toLocaleString()}</span></div>
       <div class="progress-wrap"><div class="progress-bar"><div class="progress-fill" style="width:${jobs.length?Math.round(done/jobs.length*100):100}%"></div></div>
       <div class="progress-label">${done} / ${jobs.length} jobs complete</div></div>`;
-    const tbl = document.createElement('table');
-    tbl.innerHTML = `<tr><th>Job</th><th>Qty</th><th>Progress</th><th>Assigned</th><th>Status</th></tr>` + jobs.map(j=>{
-      const w = j.assignedWorkerId?state.workers[j.assignedWorkerId]:null;
-      return `<tr><td>${escapeHtml(j.recipeSnapshot.name)}</td><td>${j.targetQty}</td><td>${j.completedQty}/${j.targetQty}</td><td>${w?escapeHtml(w.name):'<span class="hint">unassigned</span>'}</td>
-        <td><span class="tag ${j.status==='done'?'product':(j.status==='open'?'cut':'raw')}">${j.status}</span></td></tr>`;
-    }).join('');
-    card.appendChild(tbl);
+    if(jobs.length>0){
+      const tbl = document.createElement('table');
+      tbl.innerHTML = `<tr><th>Job</th><th>Qty</th><th>Progress</th><th>Assigned</th><th>Status</th></tr>`;
+      jobs.forEach(j=>{
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td>${escapeHtml(j.recipeSnapshot.name)}</td><td>${j.targetQty}</td><td>${j.completedQty}/${j.targetQty}</td>
+          <td></td>
+          <td><span class="tag ${j.status==='done'?'product':(j.status==='open'?'cut':'raw')}">${j.status}</span></td>`;
+        const assignCell = tr.children[3];
+        if(j.status==='done'){
+          assignCell.innerHTML = `<span class="hint">${j.assignedWorkerId&&state.workers[j.assignedWorkerId]?escapeHtml(state.workers[j.assignedWorkerId].name):'—'}</span>`;
+        } else {
+          const sel = document.createElement('select'); sel.style.maxWidth='180px';
+          sel.innerHTML = `<option value="">— assign worker —</option>` +
+            Object.values(state.workers).map(wk=>`<option value="${wk.id}" ${j.assignedWorkerId===wk.id?'selected':''}>${escapeHtml(wk.name)}</option>`).join('');
+          sel.onchange = (e)=>{
+            j.assignedWorkerId = e.target.value||null;
+            log(`Job ${j.id} assigned to ${j.assignedWorkerId?state.workers[j.assignedWorkerId].name:'nobody'}.`);
+            queueSave(); renderAll();
+          };
+          assignCell.appendChild(sel);
+        }
+        tbl.appendChild(tr);
+      });
+      card.appendChild(tbl);
+    }
+    const delBtn = mkSmallBtn('Delete Order', ()=>{
+      const msg = jobs.some(j=>j.history && j.history.length>0)
+        ? `Delete this order? Some of its jobs have logged progress — deleting will reverse that inventory too. This can't be undone.`
+        : `Delete this order and its ${jobs.length} job(s)? This can't be undone.`;
+      if(confirm(msg)){ deleteOrder(o.id); toast('Order deleted.'); renderAll(); }
+    }, 'danger');
+    delBtn.style.marginTop = '10px';
+    card.appendChild(delBtn);
     el.appendChild(card);
   });
   return el;
@@ -1265,7 +1435,8 @@ function openOrderModal(){
   };
   document.getElementById('f-confirm').onclick = ()=>{
     const qty = parseInt(document.getElementById('f-qty').value)||0;
-    const plan = lastPlan || explodeOrder(prodId, qty);
+    if(qty<=0 || !prodId){ toast('Enter a valid quantity.', true); return; }
+    const plan = explodeOrder(prodId, qty); // always fresh — don't trust a cached preview if qty changed after previewing
     const orderId = nid('order');
     const jobIds = [];
     plan.filter(p=>p.net>0).forEach(p=>{ if(p.recipe){ const job=createJob(p.recipe.id, p.net, orderId); jobIds.push(job.id); } });
@@ -1422,7 +1593,11 @@ function openAdminCompleteModal(job){
   const out = state.items[r.outputItemId];
   const body = document.createElement('div');
   body.innerHTML = `<h3>Log Completion — ${escapeHtml(r.name)}</h3>
-    <div class="hint mb">${job.id} · logging on behalf of a worker who can't do it themselves.</div>`;
+    <div class="hint mb">${job.id} · logging on behalf of a worker who can't do it themselves.</div>
+    <div class="field"><label>Credit this to</label><select id="f-worker">
+      <option value="">— unspecified —</option>
+      ${Object.values(state.workers).map(w=>`<option value="${w.id}" ${job.assignedWorkerId===w.id?'selected':''}>${escapeHtml(w.name)}</option>`).join('')}
+    </select></div>`;
   openModal(body);
 
   if(!r.isCutting){
@@ -1440,7 +1615,8 @@ function openAdminCompleteModal(job){
     document.getElementById('f-cancel').onclick = closeModal;
     if(cap>0) document.getElementById('f-save').onclick = ()=>{
       const q = Math.max(1, Math.min(cap, parseInt(document.getElementById('f-qty').value)||0));
-      if(completeJob(job.id, q)){ toast(`+${q} ${out.name} — inventory synced.`); closeModal(); renderAll(); }
+      const wid = document.getElementById('f-worker').value || null;
+      if(completeJob(job.id, q, wid)){ toast(`+${q} ${out.name} — inventory synced.`); closeModal(); renderAll(); }
     };
   } else {
     const rawItem = state.items[r.inputs[0].itemId];
@@ -1479,7 +1655,8 @@ function openAdminCompleteModal(job){
       const note = document.getElementById('f-note').value.trim();
       if(beams<=0){ toast('Enter beams used.', true); return; }
       if(beams>rawItem.qty){ toast('Not enough beams in stock for that.', true); return; }
-      if(submitCuttingRun(job.id, beams, outLines, note)){ toast('Cut logged — inventory synced.'); closeModal(); renderAll(); }
+      const wid = document.getElementById('f-worker').value || null;
+      if(submitCuttingRun(job.id, beams, outLines, note, wid)){ toast('Cut logged — inventory synced.'); closeModal(); renderAll(); }
     };
   }
 }
@@ -1578,6 +1755,609 @@ function renderAdminsPanel(){
   addRow.appendChild(addBtn);
   card.appendChild(addRow);
   el.appendChild(card);
+  return el;
+}
+
+function collectHistoryEntries(fromDate, toDate){
+  // fromDate/toDate are 'YYYY-MM-DD' strings (inclusive). Flattens every
+  // job's history into a single list with enough context (item names,
+  // worker names) to report on, filtered to the requested range.
+  const entries = [];
+  Object.values(state.jobs).forEach(job=>{
+    const r = job.recipeSnapshot;
+    (job.history||[]).forEach(h=>{
+      const day = h.ts.slice(0,10);
+      if(fromDate && day<fromDate) return;
+      if(toDate && day>toDate) return;
+      if(h.type==='complete'){
+        entries.push({ day, ts:h.ts, jobId:job.id, recipeName:r.name, itemId:h.outputItemId,
+          itemName:state.items[h.outputItemId]?state.items[h.outputItemId].name:'?', qty:h.qty,
+          type:'complete', workerId:h.workerId||null });
+      } else if(h.type==='cut'){
+        entries.push({ day, ts:h.ts, jobId:job.id, recipeName:r.name, itemId:null, itemName:'Cutting run',
+          qty:h.producedTarget||0, beamsUsed:h.beamsUsed||0, rawItemId:h.rawItemId,
+          rawItemName: state.items[h.rawItemId]?state.items[h.rawItemId].name:'?', type:'cut', workerId:h.workerId||null });
+      }
+    });
+  });
+  return entries.sort((a,b)=>b.ts.localeCompare(a.ts));
+}
+
+// Reusable horizontal bar chart. `data` is [{label, value}] — sort it
+// before passing in, this just renders. Used across every Reports view so
+// By Day / By Worker / By Item / By Material all look and behave the same.
+function mkBarChart(data, opts={}){
+  const wrap = document.createElement('div');
+  const items = opts.maxBars ? data.slice(0, opts.maxBars) : data;
+  if(items.length===0){ wrap.innerHTML = `<div class="hint" style="padding:6px 0;">No data in this range.</div>`; return wrap; }
+  const max = Math.max(...items.map(d=>d.value), 1);
+  items.forEach(d=>{
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;align-items:center;gap:10px;padding:5px 0;';
+    row.innerHTML = `
+      <div style="width:${opts.labelWidth||130}px;flex-shrink:0;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(d.label)}">${escapeHtml(d.label)}</div>
+      <div style="flex:1;background:var(--bg-2);border-radius:4px;overflow:hidden;height:16px;">
+        <div style="width:${Math.round(d.value/max*100)}%;background:var(${opts.color||'--yellow'});height:100%;border-radius:4px;"></div>
+      </div>
+      <div style="width:48px;text-align:right;font-size:12px;font-weight:600;flex-shrink:0;">${d.value}${opts.unit?' '+opts.unit:''}</div>`;
+    wrap.appendChild(row);
+  });
+  return wrap;
+}
+
+function collectScheduleEntries(fromDate, toDate){
+  return Object.values(state.schedule).filter(t=>{
+    if(fromDate && t.date<fromDate) return false;
+    if(toDate && t.date>toDate) return false;
+    return true;
+  });
+}
+function taskMinutes(t){ return Math.max(0, timeToMinutes(t.endTime)-timeToMinutes(t.startTime)); }
+
+function renderReportsPanel(){
+  const el = document.createElement('div');
+  const head = document.createElement('div'); head.className='panel-head';
+  head.innerHTML = `<div><h2>Reports</h2><p>Completed work over any span you pick — click a number below to drill in, or use the tabs.</p></div>`;
+  el.appendChild(head);
+
+  // Date range controls
+  const filterBar = document.createElement('div'); filterBar.className='row'; filterBar.style.cssText='align-items:center;gap:10px;margin-bottom:16px;flex-wrap:wrap;';
+  const mkPreset = (label, days)=>{
+    const b = document.createElement('button'); b.className='btn small ghost'; b.textContent=label;
+    b.onclick = ()=>{
+      const to = new Date();
+      const from = days===null ? null : new Date(Date.now()-(days-1)*24*60*60*1000);
+      ui.reportsFrom = from ? from.toISOString().slice(0,10) : '';
+      ui.reportsTo = to.toISOString().slice(0,10);
+      renderAll();
+    };
+    return b;
+  };
+  filterBar.appendChild(mkPreset('Today', 1));
+  filterBar.appendChild(mkPreset('This Week', 7));
+  filterBar.appendChild(mkPreset('This Month', 30));
+  filterBar.appendChild(mkPreset('All Time', null));
+  const fromField = document.createElement('div'); fromField.innerHTML = `<label class="hint" style="display:block;margin-bottom:2px;">From</label>`;
+  const fromInput = document.createElement('input'); fromInput.type='date'; fromInput.value=ui.reportsFrom;
+  fromInput.onchange = e=>{ ui.reportsFrom = e.target.value; renderAll(); };
+  fromField.appendChild(fromInput);
+  const toField = document.createElement('div'); toField.innerHTML = `<label class="hint" style="display:block;margin-bottom:2px;">To</label>`;
+  const toInput = document.createElement('input'); toInput.type='date'; toInput.value=ui.reportsTo;
+  toInput.onchange = e=>{ ui.reportsTo = e.target.value; renderAll(); };
+  toField.appendChild(toInput);
+  filterBar.appendChild(fromField); filterBar.appendChild(toField);
+  el.appendChild(filterBar);
+
+  const entries = collectHistoryEntries(ui.reportsFrom, ui.reportsTo);
+  const completions = entries.filter(e=>e.type==='complete');
+  const cuts = entries.filter(e=>e.type==='cut');
+  const totalUnits = completions.reduce((s,e)=>s+e.qty,0) + cuts.reduce((s,e)=>s+e.qty,0);
+  const totalBeams = cuts.reduce((s,e)=>s+e.beamsUsed,0);
+
+  if(entries.length===0){
+    el.appendChild(emptyState('No completed work in this range','Try a wider date range, or check back once some jobs have progress logged.'));
+    return el;
+  }
+
+  // Clickable stat cards — double as quick-nav into the relevant detail view
+  const view = ui.reportsView || 'overview';
+  const statRow = document.createElement('div'); statRow.className='row'; statRow.style.cssText='gap:12px;margin-bottom:16px;flex-wrap:wrap;';
+  const mkStat = (label, value, viewKey)=>{
+    const active = view===viewKey;
+    const c = document.createElement('div'); c.className='card';
+    c.style.cssText = `flex:1;min-width:150px;text-align:center;cursor:pointer;border-color:${active?'var(--yellow)':'var(--line)'};`;
+    c.innerHTML = `<div style="font-size:26px;font-weight:700;${active?'color:var(--yellow);':''}">${value}</div><div class="hint" style="margin-top:2px;">${label}</div>`;
+    c.onclick = ()=>{ ui.reportsView = viewKey; renderAll(); };
+    return c;
+  };
+  statRow.appendChild(mkStat('Units Produced', totalUnits, 'overview'));
+  statRow.appendChild(mkStat('Assembly Completions', completions.length, 'item'));
+  statRow.appendChild(mkStat('Cutting Runs', cuts.length, 'material'));
+  statRow.appendChild(mkStat('Beams Used', totalBeams, 'material'));
+  el.appendChild(statRow);
+
+  // Tabs — same views the stat cards jump to, for free browsing
+  const viewTabs = [['overview','Overview'],['day','By Day'],['worker','By Worker'],['item','By Item'],['material','By Material'],['task','By Task']];
+  const tabRow = document.createElement('div'); tabRow.style.cssText='display:flex;gap:6px;margin-bottom:16px;flex-wrap:wrap;border-bottom:1px solid var(--line);padding-bottom:12px;';
+  viewTabs.forEach(([key,label])=>{
+    const b = document.createElement('button'); b.className='btn small ' + (view===key?'primary':'ghost'); b.textContent=label;
+    b.onclick = ()=>{ ui.reportsView=key; renderAll(); };
+    tabRow.appendChild(b);
+  });
+  el.appendChild(tabRow);
+
+  // Shared aggregations
+  const byDay = {};
+  entries.forEach(e=>{ byDay[e.day] = (byDay[e.day]||0) + e.qty; });
+  const byWorker = {};
+  entries.forEach(e=>{
+    const key = e.workerId || '__unassigned';
+    if(!byWorker[key]) byWorker[key] = { units:0, completions:0, cuts:0, beams:0, jobs:new Set() };
+    byWorker[key].units += e.qty;
+    byWorker[key].jobs.add(e.jobId);
+    if(e.type==='complete') byWorker[key].completions++;
+    else { byWorker[key].cuts++; byWorker[key].beams += e.beamsUsed; }
+  });
+  const byItem = {};
+  completions.forEach(e=>{ byItem[e.itemName] = (byItem[e.itemName]||0) + e.qty; });
+  const byMaterial = {};
+  cuts.forEach(e=>{
+    const key = e.rawItemName;
+    if(!byMaterial[key]) byMaterial[key] = { beams:0, produced:0, runs:0 };
+    byMaterial[key].beams += e.beamsUsed;
+    byMaterial[key].produced += e.qty;
+    byMaterial[key].runs += 1;
+  });
+
+  const workerName = wid => wid==='__unassigned' ? 'Unattributed' : (state.workers[wid]?state.workers[wid].name:'Removed worker');
+
+  if(view==='overview'){
+    const dayChartData = Object.keys(byDay).sort().map(d=>({label:new Date(d+'T00:00:00').toLocaleDateString(undefined,{month:'short',day:'numeric'}), value:byDay[d]}));
+    const dayCard = document.createElement('div'); dayCard.className='card';
+    dayCard.innerHTML = `<h3>Units Produced by Day</h3>`;
+    dayCard.appendChild(mkBarChart(dayChartData, {color:'--yellow', maxBars:14}));
+    el.appendChild(dayCard);
+
+    const cols = document.createElement('div'); cols.style.cssText='display:flex;gap:16px;margin-top:16px;flex-wrap:wrap;';
+    const topWorkers = document.createElement('div'); topWorkers.className='card'; topWorkers.style.flex='1'; topWorkers.style.minWidth='280px';
+    topWorkers.innerHTML = `<h3>Top Workers</h3>`;
+    topWorkers.appendChild(mkBarChart(Object.entries(byWorker).sort((a,b)=>b[1].units-a[1].units).map(([wid,d])=>({label:workerName(wid), value:d.units})), {color:'--blue', maxBars:5}));
+    const seeAllW = document.createElement('button'); seeAllW.className='btn small ghost'; seeAllW.style.marginTop='8px'; seeAllW.textContent='See full breakdown →';
+    seeAllW.onclick = ()=>{ ui.reportsView='worker'; renderAll(); };
+    topWorkers.appendChild(seeAllW);
+    cols.appendChild(topWorkers);
+
+    const topItems = document.createElement('div'); topItems.className='card'; topItems.style.flex='1'; topItems.style.minWidth='280px';
+    topItems.innerHTML = `<h3>Top Items</h3>`;
+    topItems.appendChild(mkBarChart(Object.entries(byItem).sort((a,b)=>b[1]-a[1]).map(([name,qty])=>({label:name, value:qty})), {color:'--green', maxBars:5}));
+    const seeAllI = document.createElement('button'); seeAllI.className='btn small ghost'; seeAllI.style.marginTop='8px'; seeAllI.textContent='See full breakdown →';
+    seeAllI.onclick = ()=>{ ui.reportsView='item'; renderAll(); };
+    topItems.appendChild(seeAllI);
+    cols.appendChild(topItems);
+    el.appendChild(cols);
+  }
+
+  else if(view==='day'){
+    const dayCard = document.createElement('div'); dayCard.className='card';
+    dayCard.innerHTML = `<h3>Units Produced by Day</h3>`;
+    dayCard.appendChild(mkBarChart(Object.keys(byDay).sort().map(d=>({label:new Date(d+'T00:00:00').toLocaleDateString(undefined,{weekday:'short',month:'short',day:'numeric'}), value:byDay[d]})), {color:'--yellow', labelWidth:150}));
+    el.appendChild(dayCard);
+  }
+
+  else if(view==='worker'){
+    const chartCard = document.createElement('div'); chartCard.className='card';
+    chartCard.innerHTML = `<h3>Units Produced by Worker</h3>`;
+    chartCard.appendChild(mkBarChart(Object.entries(byWorker).sort((a,b)=>b[1].units-a[1].units).map(([wid,d])=>({label:workerName(wid), value:d.units})), {color:'--blue', labelWidth:150}));
+    el.appendChild(chartCard);
+
+    const tblCard = document.createElement('div'); tblCard.className='card'; tblCard.style.marginTop='16px';
+    tblCard.innerHTML = `<h3>Detail</h3>`;
+    const tbl = document.createElement('table');
+    tbl.innerHTML = `<tr><th>Worker</th><th>Units Produced</th><th>Assembly</th><th>Cutting Runs</th><th>Beams Used</th><th>Jobs Touched</th></tr>` +
+      Object.entries(byWorker).sort((a,b)=>b[1].units-a[1].units).map(([wid,d])=>
+        `<tr><td>${escapeHtml(workerName(wid))}</td><td>${d.units}</td><td>${d.completions}</td><td>${d.cuts}</td><td>${d.beams}</td><td>${d.jobs.size}</td></tr>`
+      ).join('');
+    tblCard.appendChild(tbl);
+    el.appendChild(tblCard);
+  }
+
+  else if(view==='item'){
+    const chartCard = document.createElement('div'); chartCard.className='card';
+    chartCard.innerHTML = `<h3>Assembly Completions by Item</h3><div class="hint mb">What got assembled, and how much of it.</div>`;
+    chartCard.appendChild(mkBarChart(Object.entries(byItem).sort((a,b)=>b[1]-a[1]).map(([name,qty])=>({label:name, value:qty})), {color:'--green', labelWidth:170}));
+    el.appendChild(chartCard);
+  }
+
+  else if(view==='material'){
+    const chartCard = document.createElement('div'); chartCard.className='card';
+    chartCard.innerHTML = `<h3>Beams Used by Material</h3><div class="hint mb">Which raw material got cut, and how much of it.</div>`;
+    chartCard.appendChild(mkBarChart(Object.entries(byMaterial).sort((a,b)=>b[1].beams-a[1].beams).map(([name,d])=>({label:name, value:d.beams})), {color:'--yellow', labelWidth:150}));
+    el.appendChild(chartCard);
+
+    const tblCard = document.createElement('div'); tblCard.className='card'; tblCard.style.marginTop='16px';
+    tblCard.innerHTML = `<h3>Detail</h3>`;
+    const tbl = document.createElement('table');
+    tbl.innerHTML = `<tr><th>Material</th><th>Beams Used</th><th>Cutting Runs</th><th>Pieces Produced</th></tr>` +
+      Object.entries(byMaterial).sort((a,b)=>b[1].beams-a[1].beams).map(([name,d])=>
+        `<tr><td>${escapeHtml(name)}</td><td>${d.beams}</td><td>${d.runs}</td><td>${d.produced}</td></tr>`
+      ).join('');
+    tblCard.appendChild(tbl);
+    el.appendChild(tblCard);
+  }
+
+  else if(view==='task'){
+    const schedEntries = collectScheduleEntries(ui.reportsFrom, ui.reportsTo);
+    if(schedEntries.length===0){
+      el.appendChild(emptyState('No scheduled tasks in this range', 'Add tasks from the Schedule tab to start seeing this breakdown.'));
+    } else {
+      // Output produced, by task title — grouped with unit since units can
+      // differ per task (pieces, ladders, assemblies, ...).
+      const outputByTitle = {};
+      schedEntries.forEach(t=>{
+        if(t.producedQty===null || t.producedQty===undefined || t.producedQty==='') return;
+        const key = t.title + (t.producedUnit?' ('+t.producedUnit+')':'');
+        outputByTitle[key] = (outputByTitle[key]||0) + Number(t.producedQty);
+      });
+      if(Object.keys(outputByTitle).length>0){
+        const outputCard = document.createElement('div'); outputCard.className='card';
+        outputCard.innerHTML = `<h3>Output by Task</h3><div class="hint mb">Actual quantities logged, by task title.</div>`;
+        outputCard.appendChild(mkBarChart(
+          Object.entries(outputByTitle).sort((a,b)=>b[1]-a[1]).map(([title,qty])=>({label:title, value:qty})),
+          {color:'--yellow', labelWidth:170}
+        ));
+        el.appendChild(outputCard);
+      } else {
+        const warn = document.createElement('div'); warn.className='card';
+        warn.innerHTML = `<h3>No output logged yet</h3><div class="hint">Tasks are scheduled in this range, but nobody's logged what they produced — that happens from the worker's own Today's Schedule view, or by editing a task here.</div>`;
+        el.appendChild(warn);
+      }
+
+      // Time by task title, across all workers
+      const byTitle = {};
+      schedEntries.forEach(t=>{ byTitle[t.title] = (byTitle[t.title]||0) + taskMinutes(t); });
+      const titleCard = document.createElement('div'); titleCard.className='card'; titleCard.style.marginTop='16px';
+      titleCard.innerHTML = `<h3>Time by Task</h3><div class="hint mb">Total scheduled time across all workers, by task title.</div>`;
+      titleCard.appendChild(mkBarChart(
+        Object.entries(byTitle).sort((a,b)=>b[1]-a[1]).map(([title,mins])=>({label:title, value:Math.round(mins/60*10)/10})),
+        {color:'--green', labelWidth:150, unit:'h'}
+      ));
+      el.appendChild(titleCard);
+
+      // Per-worker totals + idle time (gaps between that day's scheduled tasks)
+      const byWorker = {};
+      Object.values(state.workers).forEach(w=>{ byWorker[w.id] = { name:w.name, byTitle:{}, outputByTitle:{}, totalMin:0, idleMin:0 }; });
+      schedEntries.forEach(t=>{
+        if(!byWorker[t.workerId]) return;
+        byWorker[t.workerId].byTitle[t.title] = (byWorker[t.workerId].byTitle[t.title]||0) + taskMinutes(t);
+        byWorker[t.workerId].totalMin += taskMinutes(t);
+        if(t.producedQty!==null && t.producedQty!==undefined && t.producedQty!==''){
+          const key = t.title + (t.producedUnit?' ('+t.producedUnit+')':'');
+          byWorker[t.workerId].outputByTitle[key] = (byWorker[t.workerId].outputByTitle[key]||0) + Number(t.producedQty);
+        }
+      });
+      const byWorkerDay = {};
+      schedEntries.forEach(t=>{
+        const key = t.workerId+'_'+t.date;
+        (byWorkerDay[key] = byWorkerDay[key]||[]).push(t);
+      });
+      Object.entries(byWorkerDay).forEach(([key, tasks])=>{
+        const wid = key.split('_')[0];
+        if(!byWorker[wid]) return;
+        const sorted = tasks.slice().sort((a,b)=>a.startTime.localeCompare(b.startTime));
+        for(let i=1;i<sorted.length;i++){
+          const gap = timeToMinutes(sorted[i].startTime) - timeToMinutes(sorted[i-1].endTime);
+          if(gap>0) byWorker[wid].idleMin += gap;
+        }
+      });
+      const activeWorkers = Object.values(byWorker).filter(d=>d.totalMin>0).sort((a,b)=>b.totalMin-a.totalMin);
+
+      const chartCard = document.createElement('div'); chartCard.className='card'; chartCard.style.marginTop='16px';
+      chartCard.innerHTML = `<h3>Scheduled Hours by Worker</h3>`;
+      chartCard.appendChild(mkBarChart(activeWorkers.map(d=>({label:d.name, value:Math.round(d.totalMin/60*10)/10})), {color:'--blue', labelWidth:150, unit:'h'}));
+      el.appendChild(chartCard);
+
+      const tblCard = document.createElement('div'); tblCard.className='card'; tblCard.style.marginTop='16px';
+      tblCard.innerHTML = `<h3>Detail by Worker</h3><div class="hint mb">"Idle" = gaps between scheduled tasks on days they had at least one — not full-day absence, since there's no fixed shift length.</div>`;
+      const tbl = document.createElement('table');
+      tbl.innerHTML = `<tr><th>Worker</th><th>Scheduled</th><th>Idle (gaps)</th><th>Time Breakdown</th><th>Output</th></tr>` +
+        activeWorkers.map(d=>{
+          const breakdown = Object.entries(d.byTitle).sort((a,b)=>b[1]-a[1]).map(([title,mins])=>`${escapeHtml(title)}: ${(mins/60).toFixed(1)}h`).join(', ');
+          const output = Object.entries(d.outputByTitle).sort((a,b)=>b[1]-a[1]).map(([title,qty])=>`${escapeHtml(title)}: ${qty}`).join(', ') || '<span class="hint">none logged</span>';
+          return `<tr><td>${escapeHtml(d.name)}</td><td>${(d.totalMin/60).toFixed(1)}h</td><td>${(d.idleMin/60).toFixed(1)}h</td><td class="hint">${breakdown}</td><td class="hint">${output}</td></tr>`;
+        }).join('');
+      tblCard.appendChild(tbl);
+      el.appendChild(tblCard);
+    }
+  }
+
+  return el;
+}
+
+function scheduleDayRange(tasksForDay){
+  // Default 8:00–18:00, but widen automatically if any task falls outside
+  // that window — keeps this simple with no separate "shift settings" to
+  // configure, while still handling early/late outliers gracefully.
+  let startMin = timeToMinutes('08:00'), endMin = timeToMinutes('18:00');
+  tasksForDay.forEach(t=>{
+    startMin = Math.min(startMin, timeToMinutes(t.startTime));
+    endMin = Math.max(endMin, timeToMinutes(t.endTime));
+  });
+  return {startMin, endMin};
+}
+
+function openTaskModal(prefill){
+  const isNew = !prefill.id;
+  const body = document.createElement('div');
+  const recipeOptions = Object.values(state.recipes).map(r=>`<option value="${r.id}" ${prefill.recipeId===r.id?'selected':''}>${escapeHtml(r.name)}</option>`).join('');
+  const workerChecks = Object.values(state.workers).map(w=>
+    `<label style="display:flex;align-items:center;gap:6px;font-size:13px;padding:3px 0;">
+      <input type="checkbox" class="f-worker-cb" value="${w.id}" ${prefill.workerId===w.id?'checked':''} style="width:auto;"> ${escapeHtml(w.name)}
+    </label>`).join('');
+
+  let outputMode = prefill.recipeId ? 'recipe' : (prefill.outputItemId ? 'existing' : 'none');
+  let selectedExistingItemId = prefill.outputItemId || null;
+  let newInputs = []; // ad-hoc BOM rows, only used if the admin defines them
+
+  body.innerHTML = `<h3>${isNew?'New Task':'Edit Task'}</h3>
+    <div class="field"><label>Worker(s)</label><div style="max-height:120px;overflow-y:auto;border:1px solid var(--line);border-radius:6px;padding:6px 10px;">${workerChecks}</div>
+      ${isNew?'<div class="hint" style="margin-top:2px;">Check more than one to give the same task to several workers at once.</div>':''}</div>
+    <div class="field"><label>Date</label><input type="date" id="f-date" value="${prefill.date||ui.scheduleDate}"></div>
+    <div class="row" style="gap:10px;">
+      <div class="field" style="flex:1;"><label>Start time</label><input type="time" id="f-start" value="${prefill.startTime||'09:00'}"></div>
+      <div class="field" style="flex:1;"><label>End time</label><input type="time" id="f-end" value="${prefill.endTime||'09:15'}"></div>
+    </div>
+    <div class="field"><label>Link to a recipe (optional — auto-fills title, real production)</label><select id="f-recipe"><option value="">— none —</option>${recipeOptions}</select></div>
+    <div class="field"><label>Title</label><input type="text" id="f-title" value="${escapeHtml(prefill.title||'')}" placeholder="e.g. Cut Rails, Cleaning, Packing"></div>
+    <div class="field"><label>Plan detail (optional)</label><input type="text" id="f-detail" value="${escapeHtml(prefill.detail||'')}" placeholder="e.g. target 10 pieces"></div>
+
+    <div id="f-output-section" class="field" style="background:var(--bg-2);border-radius:8px;padding:10px;"></div>
+
+    <div id="f-output-log-section" class="field" style="background:var(--bg-2);border-radius:8px;padding:10px;"></div>
+
+    <div class="field"><label>Notes (optional)</label><textarea id="f-notes" rows="2">${escapeHtml(prefill.notes||'')}</textarea></div>
+    <div class="modal-actions">
+      ${!isNew?'<button class="btn danger" id="f-del">Delete</button>':'<span></span>'}
+      <button class="btn ghost" id="f-cancel">Cancel</button>
+      <button class="btn primary" id="f-save">Save</button>
+    </div>`;
+  openModal(body);
+
+  function drawOutputLogSection(){
+    const wrap = document.getElementById('f-output-log-section');
+    if(isNew){
+      wrap.innerHTML = `<div class="hint">Save this task first — you'll be able to log actual output once it's created (and once the work is actually done).</div>`;
+      return;
+    }
+    const t = state.schedule[prefill.id];
+    const hasOutput = t && t.producedQty!==null && t.producedQty!==undefined;
+    if(hasOutput){
+      wrap.innerHTML = `<label>Actual output</label>
+        <div style="color:var(--green);">✓ Logged: ${t.producedQty} ${escapeHtml(t.producedUnit||'')}</div>
+        <button type="button" class="btn small ghost" id="f-clear-output" style="margin-top:6px;">Clear (reverses inventory)</button>`;
+      document.getElementById('f-clear-output').onclick = ()=>{
+        const res = clearTaskOutput(prefill.id);
+        if(!res.ok){ toast(res.error, true); return; }
+        toast('Cleared.'); drawOutputLogSection();
+      };
+    } else {
+      wrap.innerHTML = `<label>Actual output produced (optional — log once the work is done)</label>
+        <div class="row" style="gap:10px;">
+          <input type="number" id="f-log-qty" min="0" step="1" placeholder="Qty" style="flex:1;">
+          <input type="text" id="f-log-unit" value="${escapeHtml(prefill.producedUnit||'')}" placeholder="Unit (e.g. assemblies, ladders, pieces)" style="flex:2;">
+          <button type="button" class="btn small primary" id="f-log-btn">Log</button>
+        </div>
+        <div class="hint" style="margin-top:2px;">${t&&(t.recipeId||t.outputItemId)?'Linked to inventory — logging here moves real stock.':'Not linked to an item — this is descriptive only.'}</div>`;
+      document.getElementById('f-log-btn').onclick = ()=>{
+        const q = parseFloat(document.getElementById('f-log-qty').value);
+        if(isNaN(q)){ toast('Enter a quantity.', true); return; }
+        t.producedUnit = document.getElementById('f-log-unit').value.trim();
+        const res = logTaskOutput(prefill.id, q);
+        if(!res.ok){ toast(res.error, true); return; }
+        toast('Logged.'); drawOutputLogSection(); renderAll();
+      };
+    }
+  }
+
+  function drawOutputSection(){
+    const recipeSelected = !!document.getElementById('f-recipe').value;
+    const wrap = document.getElementById('f-output-section');
+    if(recipeSelected){
+      wrap.innerHTML = `<div class="hint">Output is handled by the linked recipe — its inputs are deducted and its output item credited automatically when you log a quantity.</div>`;
+      return;
+    }
+    wrap.innerHTML = `<label>Or, what does this produce? (optional — no recipe linked)</label>
+      <select id="f-outmode">
+        <option value="none" ${outputMode==='none'?'selected':''}>Nothing — just tracking time</option>
+        <option value="existing" ${outputMode==='existing'?'selected':''}>Add to an existing item</option>
+        <option value="new" ${outputMode==='new'?'selected':''}>Create a brand-new item</option>
+      </select>
+      <div id="f-outmode-detail" style="margin-top:8px;"></div>`;
+    document.getElementById('f-outmode').onchange = (e)=>{ outputMode = e.target.value; drawOutputDetail(); };
+    drawOutputDetail();
+  }
+
+  function drawOutputDetail(){
+    const detailWrap = document.getElementById('f-outmode-detail');
+    if(outputMode==='existing'){
+      detailWrap.innerHTML = `<div id="f-existing-item-wrap"></div>`;
+      const pool = itemPool(Object.values(state.items));
+      document.getElementById('f-existing-item-wrap').appendChild(mkCascadeSelect(pool, selectedExistingItemId, id=> selectedExistingItemId=id));
+      drawInputsBuilder(detailWrap);
+    } else if(outputMode==='new'){
+      detailWrap.innerHTML = `
+        <div class="row" style="gap:10px;">
+          <input type="text" id="f-newitem-name" placeholder="New item name" style="flex:2;">
+          <select id="f-newitem-type" style="flex:1;">
+            <option value="component">Component</option>
+            <option value="raw">Raw material</option>
+            <option value="product">Product</option>
+          </select>
+          <input type="text" id="f-newitem-unit" placeholder="Unit (pcs)" style="flex:1;">
+        </div>
+        <div id="f-newitem-inputs-anchor"></div>`;
+      drawInputsBuilder(document.getElementById('f-newitem-inputs-anchor'));
+    } else {
+      detailWrap.innerHTML = '';
+    }
+  }
+
+  function drawInputsBuilder(anchor){
+    const box = document.createElement('div'); box.style.marginTop='10px';
+    box.innerHTML = `<label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" id="f-define-inputs" style="width:auto;" ${newInputs.length>0?'checked':''}> Also define what this consumes (creates a reusable recipe)</label>
+      <div id="f-inputs-lines" style="margin-top:6px;display:${newInputs.length>0?'block':'none'};"></div>
+      <button type="button" class="btn small" id="f-inputs-add" style="margin-top:6px;display:${newInputs.length>0?'inline-block':'none'};">+ Add input</button>`;
+    anchor.appendChild(box);
+    const linesWrap = box.querySelector('#f-inputs-lines');
+    const addBtn = box.querySelector('#f-inputs-add');
+    function drawLines(){
+      linesWrap.innerHTML='';
+      newInputs.forEach((inp,idx)=>{
+        const row = document.createElement('div'); row.className='input-line';
+        const cascadeWrap = document.createElement('div'); cascadeWrap.style.flex='2';
+        cascadeWrap.appendChild(mkCascadeSelect(itemPool(Object.values(state.items).filter(i=>i.type!=='product')), inp.itemId, id=> newInputs[idx].itemId=id));
+        const qtyInput = document.createElement('input'); qtyInput.type='number'; qtyInput.min='0'; qtyInput.step='1'; qtyInput.value=inp.qty; qtyInput.style.flex='1';
+        qtyInput.onchange = e=> newInputs[idx].qty = parseFloat(e.target.value)||0;
+        const rm = document.createElement('button'); rm.className='btn small danger'; rm.type='button'; rm.textContent='×';
+        rm.onclick = ()=>{ newInputs.splice(idx,1); drawLines(); };
+        row.appendChild(cascadeWrap); row.appendChild(qtyInput); row.appendChild(rm);
+        linesWrap.appendChild(row);
+      });
+    }
+    box.querySelector('#f-define-inputs').onchange = (e)=>{
+      const on = e.target.checked;
+      linesWrap.style.display = on?'block':'none';
+      addBtn.style.display = on?'inline-block':'none';
+      if(on && newInputs.length===0){ newInputs.push({itemId:null, qty:1}); drawLines(); }
+    };
+    addBtn.onclick = ()=>{ newInputs.push({itemId:null, qty:1}); drawLines(); };
+    drawLines();
+  }
+
+  drawOutputSection();
+  drawOutputLogSection();
+  document.getElementById('f-recipe').onchange = (e)=>{
+    if(e.target.value && state.recipes[e.target.value]){ document.getElementById('f-title').value = state.recipes[e.target.value].name; }
+    drawOutputSection();
+  };
+  document.getElementById('f-cancel').onclick = closeModal;
+  if(!isNew){
+    document.getElementById('f-del').onclick = ()=>{
+      if(confirm('Delete this task?')){ deleteTask(prefill.id); closeModal(); toast('Task deleted.'); renderAll(); }
+    };
+  }
+  document.getElementById('f-save').onclick = ()=>{
+    const workerIds = Array.from(document.querySelectorAll('.f-worker-cb:checked')).map(cb=>cb.value);
+    let recipeId = document.getElementById('f-recipe').value || null;
+    let outputItemId = null;
+
+    if(!recipeId){
+      if(outputMode==='existing'){
+        outputItemId = selectedExistingItemId;
+      } else if(outputMode==='new'){
+        const name = document.getElementById('f-newitem-name').value.trim();
+        if(!name){ toast('Enter a name for the new item.', true); return; }
+        const type = document.getElementById('f-newitem-type').value;
+        const unit = document.getElementById('f-newitem-unit').value.trim() || 'pcs';
+        outputItemId = createItemQuick(name, type, unit);
+      }
+      // If inputs were defined for this output, turn them into a real
+      // recipe (reusable in Orders/Jobs too) and link the task to it —
+      // this keeps ONE deduction path instead of a second shadow system.
+      if(outputItemId && newInputs.length>0 && newInputs.some(i=>i.itemId)){
+        const cleanInputs = newInputs.filter(i=>i.itemId && i.qty>0);
+        if(cleanInputs.length>0){
+          const rid = nid('recipe');
+          const title = document.getElementById('f-title').value.trim() || state.items[outputItemId].name;
+          state.recipes[rid] = { id:rid, name:title, outputItemId, inputs:cleanInputs, isCutting:false };
+          log(`Recipe created from task: ${title}`);
+          recipeId = rid;
+        }
+      }
+    }
+
+    const taskBase = {
+      id: prefill.id || null,
+      date: document.getElementById('f-date').value,
+      startTime: document.getElementById('f-start').value,
+      endTime: document.getElementById('f-end').value,
+      recipeId,
+      outputItemId: recipeId ? null : outputItemId,
+      title: document.getElementById('f-title').value.trim(),
+      detail: document.getElementById('f-detail').value.trim(),
+      notes: document.getElementById('f-notes').value.trim(),
+    };
+    const result = saveTaskForWorkers(taskBase, workerIds);
+    if(!result.ok){ toast(result.error, true); return; }
+    closeModal(); toast('Saved.'); renderAll();
+  };
+}
+
+function renderSchedulePanel(){
+  const el = document.createElement('div');
+  const head = document.createElement('div'); head.className='panel-head';
+  head.innerHTML = `<div><h2>Schedule</h2><p>Assign each worker's day, block by block. Click any task to edit it, or click empty space in a row to add one.</p></div>`;
+  el.appendChild(head);
+
+  const dateRow = document.createElement('div'); dateRow.className='row'; dateRow.style.cssText='align-items:center;gap:10px;margin-bottom:16px;flex-wrap:wrap;';
+  const dateField = document.createElement('div');
+  const dateLabel = document.createElement('label'); dateLabel.className='hint'; dateLabel.style.display='block'; dateLabel.textContent='Date';
+  const dateInput = document.createElement('input'); dateInput.type='date'; dateInput.value = ui.scheduleDate;
+  dateInput.onchange = e=>{ ui.scheduleDate = e.target.value; renderAll(); };
+  dateField.appendChild(dateLabel); dateField.appendChild(dateInput);
+  dateRow.appendChild(dateField);
+  const addBtn = document.createElement('button'); addBtn.className='btn primary small'; addBtn.textContent='+ Add Task';
+  addBtn.onclick = ()=> openTaskModal({ workerId: Object.values(state.workers)[0]?Object.values(state.workers)[0].id:null, date: ui.scheduleDate });
+  dateRow.appendChild(addBtn);
+  el.appendChild(dateRow);
+
+  if(Object.keys(state.workers).length===0){
+    el.appendChild(emptyState('No workers yet','Add workers from the Workers tab before scheduling tasks.'));
+    return el;
+  }
+
+  const tasksForDay = Object.values(state.schedule).filter(t=>t.date===ui.scheduleDate);
+  const {startMin, endMin} = scheduleDayRange(tasksForDay);
+  const totalMin = Math.max(1, endMin-startMin);
+
+  const gridCard = document.createElement('div'); gridCard.className='card'; gridCard.style.cssText='overflow-x:auto;';
+  const gridInner = document.createElement('div'); gridInner.style.cssText='min-width:700px;';
+
+  // Hour ruler header
+  const ruler = document.createElement('div'); ruler.style.cssText='display:flex;margin-left:130px;border-bottom:1px solid var(--line);padding-bottom:4px;margin-bottom:6px;position:relative;height:16px;';
+  for(let m=Math.ceil(startMin/60)*60; m<=endMin; m+=60){
+    const pct = (m-startMin)/totalMin*100;
+    const tick = document.createElement('div'); tick.style.cssText = `position:absolute;left:${pct}%;font-size:10px;color:var(--ink-dim);transform:translateX(-50%);`;
+    tick.textContent = minutesToLabel(m).replace(':00','').replace(' ','');
+    ruler.appendChild(tick);
+  }
+  gridInner.appendChild(ruler);
+
+  Object.values(state.workers).forEach(w=>{
+    const myTasks = tasksForDay.filter(t=>t.workerId===w.id).sort((a,b)=>a.startTime.localeCompare(b.startTime));
+    const row = document.createElement('div'); row.style.cssText='display:flex;align-items:stretch;margin-bottom:6px;';
+    const label = document.createElement('div'); label.style.cssText='width:130px;flex-shrink:0;font-size:12px;padding-top:6px;';
+    label.textContent = w.name;
+    row.appendChild(label);
+    const track = document.createElement('div'); track.style.cssText='flex:1;position:relative;height:34px;background:var(--bg-2);border-radius:5px;cursor:pointer;';
+    track.title = 'Click to add a task for ' + w.name;
+    track.onclick = (e)=>{ if(e.target===track) openTaskModal({ workerId:w.id, date:ui.scheduleDate }); };
+    myTasks.forEach(t=>{
+      const left = (timeToMinutes(t.startTime)-startMin)/totalMin*100;
+      const width = Math.max(1.5, (timeToMinutes(t.endTime)-timeToMinutes(t.startTime))/totalMin*100);
+      const hasOutput = t.producedQty!==null && t.producedQty!==undefined && t.producedQty!=='';
+      const block = document.createElement('div');
+      block.style.cssText = `position:absolute;left:${left}%;width:${width}%;top:3px;bottom:3px;background:var(--yellow);border-radius:4px;overflow:hidden;padding:2px 6px;cursor:pointer;${hasOutput?'box-shadow:inset 0 0 0 2px var(--green);':''}`;
+      block.innerHTML = `<div style="font-size:10px;font-weight:700;color:#1a1a1a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(t.title)}${hasOutput?' ✓'+t.producedQty:''}</div>`;
+      block.title = `${t.title}${t.detail?' — '+t.detail:''} (${minutesToLabel(timeToMinutes(t.startTime))}–${minutesToLabel(timeToMinutes(t.endTime))})${hasOutput?` — produced ${t.producedQty} ${t.producedUnit||''}`:''}`;
+      block.onclick = (e)=>{ e.stopPropagation(); openTaskModal(t); };
+      track.appendChild(block);
+    });
+    row.appendChild(track);
+    gridInner.appendChild(row);
+  });
+  gridCard.appendChild(gridInner);
+  el.appendChild(gridCard);
+
   return el;
 }
 
@@ -1682,6 +2462,60 @@ function renderWorker(){
   sessionBar.appendChild(outBtn);
   wrap.appendChild(sessionBar);
 
+  // Today's schedule — this worker's own agenda for the day
+  const myTasksToday = Object.values(state.schedule)
+    .filter(t=>t.workerId===ui.workerId && t.date===todayStr())
+    .sort((a,b)=>a.startTime.localeCompare(b.startTime));
+  if(myTasksToday.length>0){
+    const schedCard = document.createElement('div'); schedCard.className='card'; schedCard.style.marginBottom='14px';
+    schedCard.innerHTML = `<h3>Today's Schedule</h3>`;
+    myTasksToday.forEach(t=>{
+      const hasOutput = t.producedQty!==null && t.producedQty!==undefined && t.producedQty!=='';
+      const isLinked = !!(t.recipeId || t.outputItemId);
+      const row = document.createElement('div'); row.style.cssText='padding:8px 0;border-bottom:1px solid var(--bg-2);';
+      row.innerHTML = `<div style="display:flex;justify-content:space-between;"><b>${escapeHtml(t.title)}</b><span class="hint">${minutesToLabel(timeToMinutes(t.startTime))} – ${minutesToLabel(timeToMinutes(t.endTime))}</span></div>
+        ${t.detail?`<div class="hint" style="margin-top:2px;">${escapeHtml(t.detail)}</div>`:''}
+        ${t.notes?`<div class="hint" style="margin-top:2px;">${escapeHtml(t.notes)}</div>`:''}`;
+      const logRow = document.createElement('div'); logRow.style.cssText='display:flex;gap:6px;align-items:center;margin-top:6px;flex-wrap:wrap;';
+      if(hasOutput){
+        logRow.innerHTML = `<span style="color:var(--green);font-size:12px;">✓ Logged: ${t.producedQty} ${escapeHtml(t.producedUnit||'')}</span>`;
+      } else {
+        const qtyInput = document.createElement('input'); qtyInput.type='number'; qtyInput.min='0'; qtyInput.placeholder='Qty produced'; qtyInput.style.cssText='width:110px;';
+        const unitInput = document.createElement('input'); unitInput.type='text'; unitInput.value=t.producedUnit||''; unitInput.placeholder='Unit (e.g. pieces)'; unitInput.style.cssText='width:140px;';
+        const logBtn = document.createElement('button'); logBtn.className='btn small primary'; logBtn.textContent='Log Output';
+        logBtn.onclick = ()=>{
+          const q = parseFloat(qtyInput.value);
+          if(isNaN(q) || q<0){ toast('Enter a quantity.', true); return; }
+          t.producedUnit = unitInput.value.trim();
+          const res = logTaskOutput(t.id, q);
+          if(!res.ok){ toast(res.error, true); return; }
+          toast('Logged.'); renderAll();
+        };
+        logRow.appendChild(qtyInput); logRow.appendChild(unitInput); logRow.appendChild(logBtn);
+        // Not pre-linked to any item by admin — let the worker attach a
+        // brand-new item on the spot if this actually produced something.
+        if(!isLinked){
+          const newItemBtn = document.createElement('button'); newItemBtn.className='btn small ghost'; newItemBtn.textContent='+ This made a new item';
+          newItemBtn.onclick = ()=>{
+            const name = prompt('Name of the new item this produced:');
+            if(!name || !name.trim()) return;
+            const type = prompt('Type — type exactly: raw, component, or product', 'component');
+            const validType = ['raw','component','product'].includes((type||'').trim()) ? type.trim() : 'component';
+            const unit = prompt('Unit (e.g. pcs):', 'pcs') || 'pcs';
+            t.outputItemId = createItemQuick(name.trim(), validType, unit.trim());
+            queueSave();
+            toast(`${name.trim()} added to Inventory — now enter the quantity and log it.`);
+            renderAll();
+          };
+          logRow.appendChild(newItemBtn);
+        }
+      }
+      row.appendChild(logRow);
+      schedCard.appendChild(row);
+    });
+    wrap.appendChild(schedCard);
+  }
+
   const myJobs = Object.values(state.jobs).filter(j=>j.assignedWorkerId===ui.workerId && j.status==='open').sort((a,b)=>a.createdAt.localeCompare(b.createdAt));
   const doneTotal = Object.values(state.jobs).filter(j=>j.assignedWorkerId===ui.workerId && j.status==='done').length;
   const summary = document.createElement('div'); summary.className='hint mb';
@@ -1725,7 +2559,7 @@ function renderWorkerJobCard(j){
       const completeBtn = document.createElement('button'); completeBtn.className='btn primary'; completeBtn.textContent=`Mark Complete (up to ${cap})`;
       completeBtn.onclick = ()=>{
         const q = Math.max(1, Math.min(cap, parseInt(qtyInput.value)||0));
-        if(completeJob(j.id, q)){ toast(`+${q} ${out.name} — inventory synced.`); renderAll(); }
+        if(completeJob(j.id, q, ui.workerId)){ toast(`+${q} ${out.name} — inventory synced.`); renderAll(); }
       };
       controlRow.appendChild(qtyInput); controlRow.appendChild(completeBtn);
     } else {
@@ -1782,7 +2616,7 @@ function renderWorkerJobCard(j){
       const note = noteInput.value.trim();
       if(beams<=0){ toast('Enter beams used.', true); return; }
       if(beams>rawItem.qty){ toast('Not enough beams in stock for that.', true); return; }
-      if(submitCuttingRun(j.id, beams, outLines, note)){ toast('Cut logged — inventory synced.'); renderAll(); }
+      if(submitCuttingRun(j.id, beams, outLines, note, ui.workerId)){ toast('Cut logged — inventory synced.'); renderAll(); }
     };
   }
 
